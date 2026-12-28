@@ -372,17 +372,19 @@ public enum SheetWetnessPreset: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
-/// Underlying support beneath the paper sheet (nothing ever presses from above).
+/// Underlying support / back-side softening of the paper sheet (nothing ever presses from above).
 public enum SheetSupportMode: String, CaseIterable, Identifiable, Sendable {
     case rigidBoard
+    case backWettedSoft
     case freeSheet
 
     public var id: String { rawValue }
 
     public var displayName: String {
         switch self {
-        case .rigidBoard: return "Жёсткий планшет под листом"
-        case .freeSheet: return "Свободный лист на весу"
+        case .rigidBoard: return "Ровный планшет"
+        case .backWettedSoft: return "Влажный оборот"
+        case .freeSheet: return "Лист на весу"
         }
     }
 }
@@ -405,7 +407,7 @@ public struct PaperConfiguration: Equatable, Sendable {
         grain: PaperGrain = .coldPress,
         gsm: Int = 300,
         supportMode: SheetSupportMode = .rigidBoard,
-        initialWetness: SheetWetnessPreset = .dampGolden,
+        initialWetness: SheetWetnessPreset = .dry,
         seed: UInt32 = 42
     ) {
         self.format = format
@@ -472,12 +474,22 @@ public struct PaperConfiguration: Equatable, Sendable {
         return grain.grainAmplitude
     }
 
-    /// Macro-deformation factor (hammock sag + wet buckling) when held freely without a rigid backing board.
+    /// Macro-deformation factor:
+    /// - `.rigidBoard`: 0 (flat predictable plane)
+    /// - `.backWettedSoft`: gentle organic softness from misting ONLY the back of stiff 300 gsm oil paper
+    ///   (slower curving botanical/orchid flows while keeping the front receptive to oil imprinting!)
+    /// - `.freeSheet`: full buckling & hammock sag on large/thin sheets
     public var effectiveBuckleFactor: Float {
-        guard supportMode == .freeSheet else { return 0.0 }
-        let gsmFactor = max(0.0, min(1.5, Float(380 - gsm) / 200.0))
-        let diagMM = hypot(effectiveWidthMM, effectiveHeightMM)
-        let sizeFactor = max(0.0, (diagMM - 260.0) / 420.0)
-        return base.buckleSusceptibility * (0.45 * gsmFactor + 0.55 * sizeFactor)
+        switch supportMode {
+        case .rigidBoard:
+            return 0.0
+        case .backWettedSoft:
+            return base == .yupo ? 0.0 : 0.34
+        case .freeSheet:
+            let gsmFactor = max(0.0, min(1.5, Float(380 - gsm) / 200.0))
+            let diagMM = hypot(effectiveWidthMM, effectiveHeightMM)
+            let sizeFactor = max(0.0, (diagMM - 260.0) / 420.0)
+            return base.buckleSusceptibility * (0.45 * gsmFactor + 0.55 * sizeFactor)
+        }
     }
 }

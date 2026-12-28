@@ -181,7 +181,8 @@ public final class TiltController {
     }
 
     public var isEffectivelyFrozen: Bool {
-        isManuallyFrozen || (tuning.autoPauseWhileDrawing && isTouchClutchActive)
+        let motionClutch = (inputMode == .deviceMotion) && tuning.autoPauseWhileDrawing && isTouchClutchActive
+        return isManuallyFrozen || motionClutch
     }
 
     /// Captures the user's comfortable resting pose as 0° flat (or resets virtual table to flat).
@@ -217,6 +218,12 @@ public final class TiltController {
     /// Incrementally nudges virtual tilt (used by macOS keyboard arrows / WASD).
     public func nudgeVirtualTilt(deltaDegrees: SIMD2<Float>) {
         setVirtualTilt(degrees: virtualTargetDegrees + deltaDegrees)
+    }
+
+    /// Injects a short manual shake/flick impulse (available from the indie tilt desk).
+    public func triggerManualShakeImpulse() {
+        let angle = Float.random(in: 0..<(2 * .pi))
+        filteredShake = SIMD2<Float>(cos(angle), sin(angle)) * 0.85
     }
 
     /// Engages or releases automatic gravity clutch during pen/finger canvas interaction.

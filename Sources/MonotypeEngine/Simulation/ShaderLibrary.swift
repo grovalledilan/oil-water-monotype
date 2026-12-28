@@ -22,6 +22,7 @@ public enum ShaderLibraryError: Error, LocalizedError {
 /// Works identically with `swift run` (without Xcode.app) and inside Xcode iOS/iPadOS/macOS builds.
 public final class ShaderLibrary: Sendable {
     public let paperLibrary: MTLLibrary
+    public let dynamicsLibrary: MTLLibrary
     public let rendererLibrary: MTLLibrary
 
     public init(device: MTLDevice) throws {
@@ -32,6 +33,13 @@ public final class ShaderLibrary: Sendable {
             device: device,
             name: "PaperGenerator.metal",
             source: headerSource + "\n" + paperSource
+        )
+
+        let dynamicsSource = try Self.loadSource(named: "FluidDynamics", extension: "metal")
+        self.dynamicsLibrary = try Self.compile(
+            device: device,
+            name: "FluidDynamics.metal",
+            source: headerSource + "\n" + dynamicsSource
         )
 
         let rendererSource = try Self.loadSource(named: "StudioRenderer", extension: "metal")

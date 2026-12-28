@@ -1,45 +1,40 @@
 import SwiftUI
 import MonotypeEngine
 
-/// Optional "Pro-Physics" drawer for fine tuning fluid constants and tilt ergonomics.
+/// Inline collapsible "Pro-Physics" side panel in warm indie workshop style.
 public struct ProPhysicsDrawer: View {
     @Binding var physics: PhysicsParameters
     @Bindable var tiltController: TiltController
-    @Binding var brushRadiusMM: Float
 
     public init(
         physics: Binding<PhysicsParameters>,
-        tiltController: TiltController,
-        brushRadiusMM: Binding<Float>
+        tiltController: TiltController
     ) {
         self._physics = physics
         self.tiltController = tiltController
-        self._brushRadiusMM = brushRadiusMM
     }
 
     public var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(alignment: .leading, spacing: 11) {
                 HStack {
                     Label("Про-физика", systemImage: "slider.horizontal.3")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .foregroundStyle(IndieTheme.brass)
                     Spacer()
                     Button("Сброс") {
                         physics = .studioDefault
                         tiltController.tuning = .studioDefault
                     }
-                    .font(.caption)
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(IndieTheme.mutedParchment)
                     .buttonStyle(.plain)
-                    .foregroundStyle(.secondary)
                 }
 
-                Divider()
-
-                // Tilt ergonomics
-                groupTitle("Управление наклоном")
+                Divider().overlay(IndieTheme.warmBorder)
 
                 if tiltController.isDeviceMotionSupported {
-                    Picker("Режим", selection: $tiltController.inputMode) {
+                    Picker("Режим наклона", selection: $tiltController.inputMode) {
                         ForEach(TiltInputMode.allCases) { mode in
                             Text(mode.displayName).tag(mode)
                         }
@@ -47,85 +42,68 @@ public struct ProPhysicsDrawer: View {
                     .pickerStyle(.segmented)
                 }
 
-                Toggle("Пауза наклона при касании", isOn: $tiltController.tuning.autoPauseWhileDrawing)
-                    .font(.caption)
-
                 sliderRow(
-                    title: "Мёртвая зона",
-                    valueText: String(format: "±%.1f°", tiltController.tuning.deadzoneDegrees),
-                    value: $tiltController.tuning.deadzoneDegrees,
-                    range: 0.0...6.0
-                )
-
-                sliderRow(
-                    title: "Макс. угол",
-                    valueText: String(format: "%.0f°", tiltController.tuning.maxTiltDegrees),
-                    value: $tiltController.tuning.maxTiltDegrees,
-                    range: 20.0...60.0
-                )
-
-                Divider()
-
-                // Fluid physics parameters (used actively from Phase 2+)
-                groupTitle("Параметры жидкостей")
-
-                sliderRow(
-                    title: "Радиус кисти",
-                    valueText: String(format: "%.0f мм", brushRadiusMM),
-                    value: $brushRadiusMM,
-                    range: 6.0...60.0
-                )
-
-                sliderRow(
-                    title: "Базовая вязкость масла",
-                    valueText: viscosityLabel(physics.oilViscosity),
-                    value: $physics.oilViscosity,
-                    range: 0.0...1.0
-                )
-
-                sliderRow(
-                    title: "Эффект Марангони",
+                    title: "Марангони (разлёт)",
                     valueText: String(format: "%.2f×", physics.marangoniStrength),
                     value: $physics.marangoniStrength,
                     range: 0.0...2.0
                 )
 
                 sliderRow(
-                    title: "Когезия (линзы/ячейки)",
+                    title: "Когезия (ячейки/линзы)",
                     valueText: String(format: "%.2f×", physics.cohesionStrength),
                     value: $physics.cohesionStrength,
                     range: 0.0...2.0
                 )
 
                 sliderRow(
-                    title: "Испарение растворителя",
+                    title: "Вязкость масла",
+                    valueText: viscosityLabel(physics.oilViscosity),
+                    value: $physics.oilViscosity,
+                    range: 0.0...1.0
+                )
+
+                sliderRow(
+                    title: "Испарение уайт-спирита",
                     valueText: String(format: "%.2f×", physics.solventEvaporationRate),
                     value: $physics.solventEvaporationRate,
-                    range: 0.0...2.0
+                    range: 0.0...2.5
+                )
+
+                sliderRow(
+                    title: "Сила гравитации",
+                    valueText: String(format: "%.2f×", physics.gravityScale),
+                    value: $physics.gravityScale,
+                    range: 0.2...2.0
                 )
 
                 sliderRow(
                     title: "Температура воды",
-                    valueText: String(format: "%.0f°C (%.1f мН/м)", physics.waterTemperatureC, physics.waterSurfaceTensionMNm),
+                    valueText: String(format: "%.0f°C", physics.waterTemperatureC),
                     value: $physics.waterTemperatureC,
                     range: 5.0...35.0
                 )
-            }
-            .padding(14)
-        }
-        .frame(width: 265)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-        )
-    }
 
-    private func groupTitle(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 11, weight: .semibold))
-            .foregroundStyle(.secondary)
-            .textCase(.uppercase)
+                Divider().overlay(IndieTheme.warmBorder)
+
+                sliderRow(
+                    title: "Мёртвая зона наклона",
+                    valueText: String(format: "±%.1f°", tiltController.tuning.deadzoneDegrees),
+                    value: $tiltController.tuning.deadzoneDegrees,
+                    range: 0.0...6.0
+                )
+
+                sliderRow(
+                    title: "Предел угла",
+                    valueText: String(format: "%.0f°", tiltController.tuning.maxTiltDegrees),
+                    value: $tiltController.tuning.maxTiltDegrees,
+                    range: 20.0...60.0
+                )
+            }
+            .padding(12)
+        }
+        .frame(width: 230)
+        .indieTray(cornerRadius: 16)
     }
 
     private func sliderRow(
@@ -134,16 +112,18 @@ public struct ProPhysicsDrawer: View {
         value: Binding<Float>,
         range: ClosedRange<Float>
     ) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(title)
-                    .font(.caption)
+                    .font(.system(size: 10.5, weight: .semibold, design: .rounded))
+                    .foregroundStyle(IndieTheme.parchment)
                 Spacer()
                 Text(valueText)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(IndieTheme.brass)
             }
             Slider(value: value, in: range)
+                .tint(IndieTheme.brass)
                 .controlSize(.small)
         }
     }

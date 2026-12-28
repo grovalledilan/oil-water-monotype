@@ -2,11 +2,11 @@ import SwiftUI
 import simd
 import MonotypeEngine
 
-/// Compact 2D Virtual Tilt Table puck & live horizon bubble indicator.
+/// Tactile brass & walnut 2D Virtual Tilt Gimbal + horizon bubble + shake impulse trigger.
 public struct TiltGimbalPuck: View {
     @Bindable var tiltController: TiltController
 
-    private let diameter: CGFloat = 112
+    private let diameter: CGFloat = 122
 
     public init(tiltController: TiltController) {
         self.tiltController = tiltController
@@ -14,46 +14,61 @@ public struct TiltGimbalPuck: View {
 
     public var body: some View {
         VStack(spacing: 8) {
+            HStack(spacing: 5) {
+                Image(systemName: "gyroscope")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(IndieTheme.brass)
+                Text("Наклон листа")
+                    .font(.system(size: 11.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(IndieTheme.parchment)
+            }
+
             ZStack {
-                // Translucent instrument dial
+                // Recessed compass dish
                 Circle()
-                    .fill(.ultraThinMaterial)
+                    .fill(
+                        RadialGradient(
+                            colors: [IndieTheme.recessedWell.opacity(0.95), Color.black.opacity(0.65)],
+                            center: .center,
+                            startRadius: 4,
+                            endRadius: diameter * 0.52
+                        )
+                    )
                     .overlay(
                         Circle()
                             .strokeBorder(
-                                tiltController.isEffectivelyFrozen ? Color.orange.opacity(0.7) : Color.white.opacity(0.22),
-                                lineWidth: 1.2
+                                tiltController.isEffectivelyFrozen ? IndieTheme.terracotta : IndieTheme.brass.opacity(0.65),
+                                lineWidth: 1.8
                             )
                     )
 
-                // Concentric reference rings (deadzone + mid + max)
+                // Concentric angle rings
                 Circle()
-                    .stroke(Color.white.opacity(0.10), style: StrokeStyle(lineWidth: 0.8, dash: [3, 3]))
-                    .frame(width: diameter * 0.52, height: diameter * 0.52)
+                    .stroke(IndieTheme.parchment.opacity(0.12), style: StrokeStyle(lineWidth: 0.9, dash: [3, 3]))
+                    .frame(width: diameter * 0.56, height: diameter * 0.56)
 
                 Circle()
-                    .stroke(Color.white.opacity(0.18), lineWidth: 0.8)
-                    .frame(width: diameter * 0.14, height: diameter * 0.14)
+                    .stroke(IndieTheme.brass.opacity(0.26), lineWidth: 0.9)
+                    .frame(width: diameter * 0.16, height: diameter * 0.16)
 
-                // Crosshair axes
+                // Brass crosshairs
                 Path { path in
                     path.move(to: CGPoint(x: diameter * 0.5, y: 10))
                     path.addLine(to: CGPoint(x: diameter * 0.5, y: diameter - 10))
                     path.move(to: CGPoint(x: 10, y: diameter * 0.5))
                     path.addLine(to: CGPoint(x: diameter - 10, y: diameter * 0.5))
                 }
-                .stroke(Color.white.opacity(0.12), lineWidth: 0.8)
+                .stroke(IndieTheme.parchment.opacity(0.12), lineWidth: 0.8)
 
-                // Live bubble / gravity handle
+                // Live vector & brass marble handle
                 let maxDeg = max(tiltController.tuning.maxTiltDegrees, 15.0)
                 let deg = tiltController.inputMode == .virtualTable
                     ? tiltController.virtualTargetDegrees
                     : tiltController.currentTilt.tiltDegrees
                 let normX = CGFloat(max(-1.0, min(1.0, deg.x / maxDeg)))
                 let normY = CGFloat(max(-1.0, min(1.0, deg.y / maxDeg)))
-                let radius = diameter * 0.41
+                let radius = diameter * 0.40
 
-                // Vector line from center
                 Path { path in
                     let center = CGPoint(x: diameter * 0.5, y: diameter * 0.5)
                     let tip = CGPoint(x: center.x + normX * radius, y: center.y + normY * radius)
@@ -61,15 +76,21 @@ public struct TiltGimbalPuck: View {
                     path.addLine(to: tip)
                 }
                 .stroke(
-                    tiltController.isEffectivelyFrozen ? Color.orange.opacity(0.6) : Color.cyan.opacity(0.75),
-                    lineWidth: 1.8
+                    tiltController.isEffectivelyFrozen ? IndieTheme.terracotta : IndieTheme.brass,
+                    style: StrokeStyle(lineWidth: 2.2, lineCap: .round)
                 )
 
-                // Gravity puck dot
                 Circle()
-                    .fill(tiltController.isEffectivelyFrozen ? Color.orange : Color.cyan)
-                    .frame(width: 14, height: 14)
-                    .shadow(color: Color.black.opacity(0.4), radius: 3, y: 1)
+                    .fill(
+                        RadialGradient(
+                            colors: [Color.white.opacity(0.95), tiltController.isEffectivelyFrozen ? IndieTheme.terracotta : IndieTheme.brass],
+                            center: .topLeading,
+                            startRadius: 1,
+                            endRadius: 10
+                        )
+                    )
+                    .frame(width: 16, height: 16)
+                    .shadow(color: Color.black.opacity(0.55), radius: 3, y: 2)
                     .offset(x: normX * radius, y: normY * radius)
             }
             .frame(width: diameter, height: diameter)
@@ -81,7 +102,7 @@ public struct TiltGimbalPuck: View {
                             tiltController.inputMode = .virtualTable
                         }
                         let center = diameter * 0.5
-                        let maxR = diameter * 0.41
+                        let maxR = diameter * 0.40
                         let dx = Float((value.location.x - center) / maxR)
                         let dy = Float((value.location.y - center) / maxR)
                         let maxDeg = tiltController.tuning.maxTiltDegrees
@@ -92,51 +113,54 @@ public struct TiltGimbalPuck: View {
                 tiltController.levelFlat()
             }
 
-            // Angle readout
             let liveDeg = tiltController.currentTilt.tiltDegrees
-            Text(String(format: "X %+.0f° · Y %+.0f°", liveDeg.x, liveDeg.y))
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .foregroundStyle(.secondary)
+            Text(String(format: "X %+.0f°  ·  Y %+.0f°", liveDeg.x, liveDeg.y))
+                .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                .foregroundStyle(IndieTheme.mutedParchment)
 
-            // Quick Freeze (Clutch) + Level 0° buttons
-            HStack(spacing: 6) {
+            // Quick Freeze / Level 0° / Shake buttons
+            HStack(spacing: 5) {
                 Button {
                     tiltController.isManuallyFrozen.toggle()
                 } label: {
-                    Label(
-                        tiltController.isManuallyFrozen ? "Пауза" : "Живой",
-                        systemImage: tiltController.isManuallyFrozen ? "pause.circle.fill" : "waveform.path"
-                    )
-                    .font(.system(size: 11, weight: .medium))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(
-                        tiltController.isManuallyFrozen
-                            ? Color.orange.opacity(0.28)
-                            : Color.white.opacity(0.08),
-                        in: Capsule()
-                    )
+                    Image(systemName: tiltController.isManuallyFrozen ? "pause.fill" : "play.fill")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(tiltController.isManuallyFrozen ? Color.black : IndieTheme.parchment)
+                        .frame(width: 34, height: 26)
+                        .background(
+                            tiltController.isManuallyFrozen ? IndieTheme.terracotta : IndieTheme.recessedWell,
+                            in: Capsule()
+                        )
                 }
                 .buttonStyle(.plain)
+                .help("Пауза гравитации (Space)")
 
                 Button {
                     tiltController.calibrateHorizon()
                 } label: {
                     Text("0°")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 5)
-                        .background(Color.white.opacity(0.08), in: Capsule())
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                        .foregroundStyle(IndieTheme.parchment)
+                        .frame(width: 38, height: 26)
+                        .background(IndieTheme.recessedWell, in: Capsule())
                 }
                 .buttonStyle(.plain)
                 .help("Выровнять лист в горизонт 0° (R)")
+
+                Button {
+                    tiltController.triggerManualShakeImpulse()
+                } label: {
+                    Image(systemName: "waveform.path.ecg")
+                        .font(.system(size: 10.5, weight: .bold))
+                        .foregroundStyle(IndieTheme.brass)
+                        .frame(width: 34, height: 26)
+                        .background(IndieTheme.recessedWell, in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("Лёгкий встрях листа (вихрь)")
             }
         }
-        .padding(10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.14), lineWidth: 1)
-        )
+        .padding(11)
+        .indieTray(cornerRadius: 18)
     }
 }
