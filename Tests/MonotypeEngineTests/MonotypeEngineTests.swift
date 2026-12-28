@@ -1,4 +1,8 @@
 import Testing
+import Foundation
+import CoreGraphics
+import ImageIO
+import UniformTypeIdentifiers
 import Metal
 import simd
 @testable import MonotypeEngine
@@ -13,8 +17,24 @@ struct MonotypeEngineTests {
     func uniformByteStridesMatchMetalStaticAsserts() {
         #expect(MemoryLayout<PaperGenUniforms>.stride == 64)
         #expect(MemoryLayout<PourUniforms>.stride == 96)
-        #expect(MemoryLayout<FluidStepUniforms>.stride == 96)
-        #expect(MemoryLayout<StudioRenderUniforms>.stride == 96)
+        #expect(MemoryLayout<FluidStepUniforms>.stride == 128)
+        #expect(MemoryLayout<StudioRenderUniforms>.stride == 128)
+    }
+
+    @Test("Sheet bend presets and steep 78-degree tilt clamp")
+    func sheetBendPresetsAndSteepTilt() {
+        var bend = SheetBendState.flat
+        #expect(bend.packedCreaseParams.x == 0.0)
+
+        bend.applyPreset(.diagSlash)
+        #expect(bend.creaseDepth > 0.4)
+        #expect(bend.cornerLift.x > 0.2)
+
+        let defaultTuning = TiltTuning.studioDefault
+        #expect(defaultTuning.maxTiltDegrees >= 75.0)
+        let steep = TiltMath.shapeTilt(rawDegrees: SIMD2<Float>(72.0, 0.0), tuning: defaultTuning)
+        #expect(steep.degrees.x > 60.0)
+        #expect(steep.gravity2D.x > 0.85)
     }
 
     // MARK: - Kubelka-Munk Subtractive Optics
@@ -236,16 +256,18 @@ struct MonotypeEngineTests {
         #expect(waterLater.nonZeroCount > Int(Float(waterEarly.nonZeroCount) * 1.25))
         #expect(oilLater.nonZeroCount > Int(Float(oilEarly.nonZeroCount) * 1.20))
 
-        // 3. Tilt the sheet so the puddle rolls across dry white paper -> must imprint onto depositK!
+        // 3. Steep critical tilt (65°) + light diagonal crease -> surges across dry paper & imprints crisp contours!
         let tilted = TiltVector(
-            gravity2D: SIMD2<Float>(0.5, 0.0),
-            tiltDegrees: SIMD2<Float>(30.0, 0.0),
+            gravity2D: SIMD2<Float>(0.90, 0.0),
+            tiltDegrees: SIMD2<Float>(65.0, 0.0),
             shakeImpulse: .zero,
             isFrozen: false
         )
-        sim.updateControlState(tilt: tilted, physics: .studioDefault)
+        var bend = SheetBendState.flat
+        bend.applyPreset(.diagSlash)
+        sim.updateControlState(tilt: tilted, physics: .studioDefault, sheetBend: bend)
         for i in 0..<25 {
-            sim.stepSimulation(dt: dt, time: t, activePour: nil, substeps: 6, waitUntilCompleted: i == 24)
+            sim.stepSimulation(dt: dt, time: t, activePour: nil, substeps: 4, waitUntilCompleted: i == 24)
             t += dt
         }
 
@@ -254,7 +276,18 @@ struct MonotypeEngineTests {
         #expect(depositAfterRoll.nonZeroCount > 100)
         #expect(depositAfterRoll.meanR > 0.0005)
 
-        // 4. Tissue blot ("Салфетка") over center significantly reduces standing surface water
+        // 4. Tissue blot ("Салфетка") over a freshly poured puddle cleanly absorbs standing surface water
+        sim.updateControlState(tilt: .flat, physics: .studioDefault, sheetBend: .flat)
+        for i in 0..<12 {
+            let pour = ActivePourInput(
+                sheetUV: SIMD2<Float>(0.5, 0.5),
+                holdDuration: Float(i) * dt,
+                mode: .oilWaterMix,
+                recipe: recipe
+            )
+            sim.stepSimulation(dt: dt, time: t, activePour: pour, substeps: 4, waitUntilCompleted: i == 11)
+            t += dt
+        }
         let waterBeforeBlot = try #require(sim.sampleTextureStats(layer: .water, centeredBoxSize: 128))
         for i in 0..<12 {
             let blot = ActivePourInput(
@@ -283,5 +316,105 @@ struct MonotypeEngineTests {
         #expect(!yupoWater.hasNonFinite)
         #expect(yupoWater.meanR > 0.5)
         #expect(abs(yupoWater.meanG) < 0.0001)
+    }
+
+    @Test("Offscreen render produces valid studio artwork image after steep tilt and diagonal crease")
+    func offscreenRenderProducesValidImage() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { return }
+
+        let config = PaperConfiguration(
+            format: .fullImperial,
+            orientation: .landscape,
+            base: .oilPaper,
+            grain: .coldPress,
+            gsm: 300,
+            supportMode: .rigidBoard,
+            initialWetness: .dry
+        )
+        let sim = try FluidSimulation(device: device, paperConfig: config)
+        let blueRecipe = PaintMixRecipe(
+            pigment: PigmentCatalog.phthaloBlue,
+            emulsionStyle: .oilIntoWaterVeil,
+            waterInMixRatio: 0.72,
+            oilConcentration: 0.65,
+            nozzleRadiusMM: 28.0,
+            flowRate: 1.4
+        )
+        let bubbleRecipe = PaintMixRecipe(
+            pigment: PigmentCatalog.ultramarine,
+            emulsionStyle: .waterIntoOilBubbles,
+            waterInMixRatio: 0.70,
+            oilConcentration: 0.58,
+            nozzleRadiusMM: 24.0,
+            flowRate: 1.3
+        )
+
+        var t: Float = 0
+        let dt: Float = 1.0 / 60.0
+
+        // 1. Press & hold Prussian Indigo emulsion at lower-right for 0.8s
+        for i in 0..<48 {
+            let pour = ActivePourInput(
+                sheetUV: SIMD2<Float>(0.68, 0.62),
+                holdDuration: Float(i) * dt,
+                mode: .oilWaterMix,
+                recipe: blueRecipe
+            )
+            sim.stepSimulation(dt: dt, time: t, activePour: pour, substeps: 6)
+            t += dt
+        }
+
+        // 2. Steep critical lift (68° upper-left) + diagonal crease "/" -> dramatic surging wing!
+        var bend = SheetBendState.flat
+        bend.applyPreset(.diagSlash)
+        let surgeUpLeft = TiltVector(
+            gravity2D: SIMD2<Float>(-0.82, -0.45),
+            tiltDegrees: SIMD2<Float>(-62.0, -32.0),
+            shakeImpulse: .zero,
+            isFrozen: false
+        )
+        sim.updateControlState(tilt: surgeUpLeft, physics: .studioDefault, sheetBend: bend)
+        for _ in 0..<45 {
+            sim.stepSimulation(dt: dt, time: t, activePour: nil, substeps: 6)
+            t += dt
+        }
+
+        // 3. Add a brief second bubble pour & swing steeply down-left to form overlapping silk folds!
+        for i in 0..<24 {
+            let pour = ActivePourInput(
+                sheetUV: SIMD2<Float>(0.55, 0.48),
+                holdDuration: Float(i) * dt,
+                mode: .oilWaterMix,
+                recipe: bubbleRecipe
+            )
+            sim.stepSimulation(dt: dt, time: t, activePour: pour, substeps: 6)
+            t += dt
+        }
+        let swingLeft = TiltVector(
+            gravity2D: SIMD2<Float>(-0.75, 0.42),
+            tiltDegrees: SIMD2<Float>(-56.0, 28.0),
+            shakeImpulse: .zero,
+            isFrozen: false
+        )
+        bend.applyPreset(.diagBackslash)
+        sim.updateControlState(tilt: swingLeft, physics: .studioDefault, sheetBend: bend)
+        for i in 0..<45 {
+            sim.stepSimulation(dt: dt, time: t, activePour: nil, substeps: 6, waitUntilCompleted: i == 44)
+            t += dt
+        }
+
+        // Level flat for studio photograph
+        sim.updateControlState(tilt: .flat, physics: .studioDefault, sheetBend: bend)
+        let img = try #require(sim.renderOffscreenImage(width: 1200, height: 900, time: t))
+        #expect(img.width == 1200)
+        #expect(img.height == 900)
+
+        if let previewPath = ProcessInfo.processInfo.environment["MONOTYPE_PREVIEW_PATH"], !previewPath.isEmpty {
+            let outURL = URL(fileURLWithPath: previewPath)
+            if let dest = CGImageDestinationCreateWithURL(outURL as CFURL, UTType.png.identifier as CFString, 1, nil) {
+                CGImageDestinationAddImage(dest, img, nil)
+                CGImageDestinationFinalize(dest)
+            }
+        }
     }
 }

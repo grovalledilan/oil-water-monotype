@@ -290,10 +290,10 @@ public enum PaperBase: String, CaseIterable, Identifiable, Sendable {
 
     public var baseColorRGB: SIMD3<Float> {
         switch self {
-        case .oilPaper: return SIMD3<Float>(0.955, 0.942, 0.915)
-        case .cotton: return SIMD3<Float>(0.962, 0.944, 0.905)
-        case .cellulose: return SIMD3<Float>(0.965, 0.960, 0.945)
-        case .yupo: return SIMD3<Float>(0.985, 0.988, 0.992)
+        case .oilPaper: return SIMD3<Float>(0.972, 0.966, 0.952) // Crisp Arches Huile Blanc-White
+        case .cotton: return SIMD3<Float>(0.964, 0.948, 0.914)
+        case .cellulose: return SIMD3<Float>(0.968, 0.964, 0.950)
+        case .yupo: return SIMD3<Float>(0.986, 0.989, 0.993)
         }
     }
 }

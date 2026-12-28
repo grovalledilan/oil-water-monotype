@@ -4,11 +4,10 @@ import MonotypeEngine
 
 /// Active direct-interaction tool on the studio paper sheet.
 public enum CanvasTool: String, CaseIterable, Identifiable, Sendable {
-    case oilWaterMix   // Primary: pours oil+solvent+water emulsion continuously while held!
-    case pureWater     // Additional water puddle / stream
-    case tissueBlot    // Soft tissue paper blotting standing water & fixing/lifting spots
-    case solventDrop   // Pure odorless White Spirit drop (Marangoni crater / lace)
-    case tiltDrag      // Direct hand-tilt drag across the canvas
+    case oilWaterMix   // Primary: pours cold water + floating non-miscible oil emulsion continuously while held!
+    case pureWater     // Additional clear water puddle / stream
+    case tissueBlot    // Soft tissue paper / roll blotting standing water & softly lifting spots
+    case tiltDrag      // Steep direct hand-tilt drag across the canvas
 
     public var id: String { rawValue }
 
@@ -17,18 +16,16 @@ public enum CanvasTool: String, CaseIterable, Identifiable, Sendable {
         case .oilWaterMix: return "Эмульсия"
         case .pureWater: return "Доп. вода"
         case .tissueBlot: return "Салфетка"
-        case .solventDrop: return "Раствор."
         case .tiltDrag: return "Наклон"
         }
     }
 
     public var hint: String {
         switch self {
-        case .oilWaterMix: return "Зажми и держи — льётся эмульсия (масло + вода), пятно растёт"
-        case .pureWater: return "Доливает чистую воду на лист (создаёт русла и раздвигает масло)"
-        case .tissueBlot: return "Промакивает лишнюю воду, фиксирует отпечаток и мягко снимает капли"
-        case .solventDrop: return "Капля уайт-спирита: раскрывает кружевной кратер (эффект Марангони)"
-        case .tiltDrag: return "Тяни по листу, чтобы плавно наклонять бумагу"
+        case .oilWaterMix: return "Зажми и держи — льётся вода с плавающей плёнкой масла, пятно растёт"
+        case .pureWater: return "Доливает чистую воду (расширяет лужу и двигает шёлковые прожилки)"
+        case .tissueBlot: return "Промакивает стоячую воду, фиксирует отпечаток и мягко снимает излишки"
+        case .tiltDrag: return "Резко тяни по листу, чтобы круто наклонить бумагу (до 78°)"
         }
     }
 
@@ -37,7 +34,6 @@ public enum CanvasTool: String, CaseIterable, Identifiable, Sendable {
         case .oilWaterMix: return "drop.halffull"
         case .pureWater: return "drop.fill"
         case .tissueBlot: return "doc.on.doc"
-        case .solventDrop: return "sparkles"
         case .tiltDrag: return "hand.draw.fill"
         }
     }
@@ -47,7 +43,6 @@ public enum CanvasTool: String, CaseIterable, Identifiable, Sendable {
         case .oilWaterMix: return .oilWaterMix
         case .pureWater: return .pureWater
         case .tissueBlot: return .tissueBlot
-        case .solventDrop: return .solventDrop
         case .tiltDrag: return nil
         }
     }
@@ -63,6 +58,7 @@ public final class MetalCanvasCoordinator: NSObject, MTKViewDelegate {
     public var paperConfig: PaperConfiguration
     public var physicsParams: PhysicsParameters
     public var paintRecipe: PaintMixRecipe
+    public var sheetBend: SheetBendState = .flat
     public var activeTool: CanvasTool = .oilWaterMix
     public var isFastDrying: Bool = false
     /// Content insets in logical points (left, top, right, bottom) keeping the paper framed cleanly among open desk panels.
@@ -107,6 +103,7 @@ public final class MetalCanvasCoordinator: NSObject, MTKViewDelegate {
         paperConfig: PaperConfiguration,
         physicsParams: PhysicsParameters,
         paintRecipe: PaintMixRecipe,
+        sheetBend: SheetBendState,
         activeTool: CanvasTool,
         isFastDrying: Bool,
         deskInsetsPt: SIMD4<Float>,
@@ -115,6 +112,7 @@ public final class MetalCanvasCoordinator: NSObject, MTKViewDelegate {
     ) {
         self.physicsParams = physicsParams
         self.paintRecipe = paintRecipe
+        self.sheetBend = sheetBend
         self.activeTool = activeTool
         self.isFastDrying = isFastDrying
         self.deskInsetsPt = deskInsetsPt
@@ -148,7 +146,7 @@ public final class MetalCanvasCoordinator: NSObject, MTKViewDelegate {
 
     public func handlePointerDrag(normalizedViewportPoint: SIMD2<Float>, deltaViewport: SIMD2<Float>) {
         if activeTool == .tiltDrag {
-            tiltController.nudgeVirtualTilt(deltaDegrees: deltaViewport * 68.0)
+            tiltController.nudgeVirtualTilt(deltaDegrees: deltaViewport * 140.0)
             return
         }
         isPointerHolding = true
@@ -180,7 +178,7 @@ public final class MetalCanvasCoordinator: NSObject, MTKViewDelegate {
         elapsedTime += dt
 
         let tilt = tiltController.step(dt: dt)
-        sim.updateControlState(tilt: tilt, physics: physicsParams)
+        sim.updateControlState(tilt: tilt, physics: physicsParams, sheetBend: sheetBend)
 
         let vpSize = SIMD2<Float>(Float(view.drawableSize.width), Float(view.drawableSize.height))
         let scale: Float
@@ -266,6 +264,7 @@ public struct MetalCanvasView: NSViewRepresentable {
     public let paperConfig: PaperConfiguration
     public let physicsParams: PhysicsParameters
     public let paintRecipe: PaintMixRecipe
+    public let sheetBend: SheetBendState
     public let tiltController: TiltController
     public let activeTool: CanvasTool
     public let isFastDrying: Bool
@@ -277,6 +276,7 @@ public struct MetalCanvasView: NSViewRepresentable {
         paperConfig: PaperConfiguration,
         physicsParams: PhysicsParameters,
         paintRecipe: PaintMixRecipe,
+        sheetBend: SheetBendState,
         tiltController: TiltController,
         activeTool: CanvasTool,
         isFastDrying: Bool,
@@ -287,6 +287,7 @@ public struct MetalCanvasView: NSViewRepresentable {
         self.paperConfig = paperConfig
         self.physicsParams = physicsParams
         self.paintRecipe = paintRecipe
+        self.sheetBend = sheetBend
         self.tiltController = tiltController
         self.activeTool = activeTool
         self.isFastDrying = isFastDrying
@@ -323,6 +324,7 @@ public struct MetalCanvasView: NSViewRepresentable {
             paperConfig: paperConfig,
             physicsParams: physicsParams,
             paintRecipe: paintRecipe,
+            sheetBend: sheetBend,
             activeTool: activeTool,
             isFastDrying: isFastDrying,
             deskInsetsPt: deskInsetsPt,
@@ -377,6 +379,7 @@ public struct MetalCanvasView: UIViewRepresentable {
     public let paperConfig: PaperConfiguration
     public let physicsParams: PhysicsParameters
     public let paintRecipe: PaintMixRecipe
+    public let sheetBend: SheetBendState
     public let tiltController: TiltController
     public let activeTool: CanvasTool
     public let isFastDrying: Bool
@@ -388,6 +391,7 @@ public struct MetalCanvasView: UIViewRepresentable {
         paperConfig: PaperConfiguration,
         physicsParams: PhysicsParameters,
         paintRecipe: PaintMixRecipe,
+        sheetBend: SheetBendState,
         tiltController: TiltController,
         activeTool: CanvasTool,
         isFastDrying: Bool,
@@ -398,6 +402,7 @@ public struct MetalCanvasView: UIViewRepresentable {
         self.paperConfig = paperConfig
         self.physicsParams = physicsParams
         self.paintRecipe = paintRecipe
+        self.sheetBend = sheetBend
         self.tiltController = tiltController
         self.activeTool = activeTool
         self.isFastDrying = isFastDrying
@@ -434,6 +439,7 @@ public struct MetalCanvasView: UIViewRepresentable {
             paperConfig: paperConfig,
             physicsParams: physicsParams,
             paintRecipe: paintRecipe,
+            sheetBend: sheetBend,
             activeTool: activeTool,
             isFastDrying: isFastDrying,
             deskInsetsPt: deskInsetsPt,

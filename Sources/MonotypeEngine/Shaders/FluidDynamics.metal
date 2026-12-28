@@ -1,4 +1,9 @@
-// Multi-phase oil-water-pigment fluid dynamics compute kernels.
+// Multi-phase Oil-on-Water Monotype Fluid Dynamics (v3 — Museum-Grade Silk & Surge Physics)
+// - `oil.r` tracks floating immiscible oil film thickness (0 = clear water void, 0.15 = gossamer silk veil, 1.0 = rich ink fold).
+// - `mobileK.rgb` & `mobileS.rgb` store INTENSIVE Kubelka-Munk pigment color (never washes out during long surges!).
+// - Realistic physical gravity surge speed (sweeps 300-600 px across Imperial/A1 sheets in ~0.8s on 60°-78° tilt!).
+// - Isotropic 8-neighbor free-surface extrapolation + curl-noise fluid branching for authentic silk wings,
+//   crisp petal contour rims, bubble voids, and pinpoint oil speckles.
 // Expects Types.metal.h to be prepended by ShaderLibrary.
 
 static inline float fdHash(float2 p, uint seed) {
@@ -18,6 +23,28 @@ static inline float fdNoise(float2 p, uint seed) {
     return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
 }
 
+static inline float fdFbm(float2 p, uint seed) {
+    float sum = 0.0;
+    float amp = 0.55;
+    float2x2 rot = float2x2(0.8, -0.6, 0.6, 0.8);
+    for (int i = 0; i < 4; ++i) {
+        sum += amp * fdNoise(p, seed + uint(i) * 23u);
+        p = rot * p * 2.05 + float2(11.3, 27.9);
+        amp *= 0.5;
+    }
+    return sum;
+}
+
+/// Divergence-free 2D curl noise producing organic swirling silk filaments & pointed wave tongues.
+static inline float2 curlNoise2D(float2 p, uint seed) {
+    float e = 0.06;
+    float nY1 = fdFbm(p + float2(0.0, e), seed);
+    float nY0 = fdFbm(p - float2(0.0, e), seed);
+    float nX1 = fdFbm(p + float2(e, 0.0), seed);
+    float nX0 = fdFbm(p - float2(e, 0.0), seed);
+    return float2((nY1 - nY0) / (2.0 * e), -(nX1 - nX0) / (2.0 * e));
+}
+
 static inline uint2 clampCoord(int2 c, uint2 size) {
     return uint2(
         uint(clamp(c.x, 0, int(size.x) - 1)),
@@ -25,13 +52,80 @@ static inline uint2 clampCoord(int2 c, uint2 size) {
     );
 }
 
-/// Continuous press-and-hold pouring kernel.
-/// Runs every frame while pointer/finger is held down (even completely stationary!):
-/// - Mode 0 (oilWaterMix): pours BOTH water + oil+solvent+pigment together with radial impingement
-///   momentum and organic marbling lobes, causing the puddle to physically grow outward in real time.
-/// - Mode 1 (pureWater): pours additional pure water puddle/channel.
-/// - Mode 2 (waterMist): mists fine water droplets.
-/// - Mode 3 (solventDrop): injects pure volatile solvent (Marangoni crater / lace bloom).
+/// Isotropic 8-neighbor Sobel gradient (zero 90° cardinal artifacts).
+static inline float2 isotropicGradR(texture2d<float, access::read> tex, int2 c, uint2 size) {
+    float tl = tex.read(clampCoord(c + int2(-1, -1), size)).r;
+    float t  = tex.read(clampCoord(c + int2( 0, -1), size)).r;
+    float tr = tex.read(clampCoord(c + int2( 1, -1), size)).r;
+    float l  = tex.read(clampCoord(c + int2(-1,  0), size)).r;
+    float r  = tex.read(clampCoord(c + int2( 1,  0), size)).r;
+    float bl = tex.read(clampCoord(c + int2(-1,  1), size)).r;
+    float b  = tex.read(clampCoord(c + int2( 0,  1), size)).r;
+    float br = tex.read(clampCoord(c + int2( 1,  1), size)).r;
+
+    float gx = ((tr + 2.0 * r + br) - (tl + 2.0 * l + bl)) * 0.125;
+    float gy = ((bl + 2.0 * b + br) - (tl + 2.0 * t + tr)) * 0.125;
+    return float2(gx, gy);
+}
+
+/// Isotropic 8-neighbor velocity smoothing & wet-frontier extrapolation.
+static inline void sampleIsotropicNeighborhood(
+    texture2d<float, access::read> tex,
+    int2 c,
+    uint2 size,
+    thread float &outMaxH,
+    thread float2 &outWeightedVel,
+    thread float2 &outAvgVel
+) {
+    const int2 offsets[8] = {
+        int2(-1,  0), int2( 1,  0), int2( 0, -1), int2( 0,  1),
+        int2(-1, -1), int2( 1, -1), int2(-1,  1), int2( 1,  1)
+    };
+    const float weights[8] = {
+        1.0, 1.0, 1.0, 1.0,
+        0.7071, 0.7071, 0.7071, 0.7071
+    };
+
+    float maxH = 0.0;
+    float sumH = 0.0;
+    float2 sumVelH = float2(0.0);
+    float2 sumVel = float2(0.0);
+    float sumW = 0.0;
+
+    for (int i = 0; i < 8; ++i) {
+        float4 s = tex.read(clampCoord(c + offsets[i], size));
+        float w = weights[i];
+        maxH = max(maxH, s.r);
+        sumH += s.r * w;
+        sumVelH += s.ba * (s.r * w);
+        sumVel += s.ba * w;
+        sumW += w;
+    }
+
+    outMaxH = maxH;
+    outWeightedVel = (sumH > 1e-5) ? (sumVelH / sumH) : float2(0.0);
+    outAvgVel = sumVel / sumW;
+}
+
+static inline void sampleMinMax4(
+    texture2d<float, access::read> tex,
+    float2 sampleCoordPx,
+    uint2 gridSize,
+    thread float4 &outMin,
+    thread float4 &outMax
+) {
+    int2 base = int2(floor(sampleCoordPx - 0.5));
+    float4 v00 = tex.read(clampCoord(base + int2(0, 0), gridSize));
+    float4 v10 = tex.read(clampCoord(base + int2(1, 0), gridSize));
+    float4 v01 = tex.read(clampCoord(base + int2(0, 1), gridSize));
+    float4 v11 = tex.read(clampCoord(base + int2(1, 1), gridSize));
+    outMin = min(min(v00, v10), min(v01, v11));
+    outMax = max(max(v00, v10), max(v01, v11));
+}
+
+/// Continuous Press-and-Hold Emulsion Pour & Tissue Blot Kernel.
+/// Pours clear carrier water + immiscible floating oil film (structured into sharp silk ribbons,
+/// bubble voids & pinpoint speckles that do NOT average out during hold!).
 kernel void applyContinuousPour(
     texture2d<float, access::read> paperStaticTex [[texture(0)]],
     texture2d<float, access::read> waterIn [[texture(1)]],
@@ -59,9 +153,16 @@ kernel void applyContinuousPour(
     float2 delta = (uv - p.centerUV) * float2(aspect, 1.0);
     float dist = length(delta);
 
-    // Affected radius slightly wider than nozzle core to impart smooth radial outflow ring.
+    // Asymmetric multi-lobe organic shape (slow phase so ribs stay razor-sharp while holding!).
+    float2 shapeCoord = delta * (1.8 / max(p.radiusUV, 0.01));
+    float2 organicWarp = float2(
+        fdFbm(shapeCoord + float2(1.7, 9.2), p.seed & 0xFFu) - 0.5,
+        fdFbm(shapeCoord + float2(8.3, 2.8), (p.seed & 0xFFu) + 43u) - 0.5
+    ) * (p.radiusUV * 0.95);
+    float warpedDist = length(delta + organicWarp);
+
     float influenceRadius = p.radiusUV * 2.1;
-    if (dist > influenceRadius) {
+    if (warpedDist > influenceRadius && dist > influenceRadius) {
         waterOut.write(water, gid);
         oilOut.write(oil, gid);
         mobileKOut.write(mK, gid);
@@ -71,119 +172,106 @@ kernel void applyContinuousPour(
 
     float4 paper = paperStaticTex.read(gid);
     float2 radialDir = (dist > 1e-5) ? (delta / dist) : float2(0.0);
-    float angle = atan2(delta.y, delta.x);
 
-    // Organic radial modulation breaks artificial geometric circles into real fluid lobes.
-    float lobeNoise = fdNoise(float2(cos(angle) * 2.2, sin(angle) * 2.2) + float2(p.holdDuration * 0.7), p.seed + 13u);
-    float fineNoise = fdNoise(float2(gid) * 0.09 + float2(p.holdDuration * 1.4, -p.holdDuration * 0.9), p.seed + 59u);
-    float organicRadius = p.radiusUV * (0.82 + 0.36 * lobeNoise);
+    // Smooth dome of incoming liquid (grows outward organically under hydrostatic head + curl swirl!).
+    float dome = smoothstep(p.radiusUV * 1.15, 0.0, warpedDist);
+    float coreMask = dome * dome;
 
-    float coreMask = smoothstep(organicRadius, 0.0, dist);
-    coreMask = coreMask * coreMask;
-
-    // Ring profile peaking near the nozzle edge to push newly poured fluid radially outward.
-    float ringPos = dist / max(organicRadius, 1e-4);
-    float ringPushMask = exp(-pow((ringPos - 0.65) * 1.85, 2.0)) * smoothstep(2.1, 0.25, ringPos);
-
-    // Subtle swirl/irregularity in impingement velocity.
-    float2 tangentDir = float2(-radialDir.y, radialDir.x);
-    float swirl = (fineNoise - 0.5) * 0.38;
-    float2 pourImpulse = (radialDir + tangentDir * swirl) * p.radialPush * ringPushMask
-                       + p.pointerVelocity * coreMask * 0.45;
+    float2 swirlVec = curlNoise2D(uv * 11.0, (p.seed & 0xFFu) + 71u);
+    float outwardRing = smoothstep(p.radiusUV * 1.85, p.radiusUV * 0.08, warpedDist) * smoothstep(0.0, p.radiusUV * 0.25, dist);
+    float2 pourVel = (radialDir * 1.0 + swirlVec * 0.65) * (p.radialPush * 1.45 * outwardRing)
+                   + p.pointerVelocity * coreMask * 0.65;
 
     if (p.mode == 0u) {
-        // MODE 0: Primary Oil-in-Water Emulsion Pour (Water + Thinned Oil together!).
-        // Water forms the expanding carrier puddle; oil film floats on top as silky veils OR discrete bubbles.
-        float waterMask = smoothstep(organicRadius * 1.32, 0.0, dist);
-        waterMask = waterMask * waterMask;
+        // MODE 0: Authentic Cup Emulsion Pour (Clear carrier water + immiscible floating oil membrane!)
+        float waterDome = smoothstep(p.radiusUV * 1.42, 0.0, warpedDist);
+        waterDome = waterDome * waterDome;
 
-        float addedWater = p.waterFlux * waterMask * (0.86 + 0.28 * (1.0 - paper.r));
-        water.r = min(water.r + addedWater, 3.5);
-        // Very slow front pore soak under fresh emulsion so rolling oil still imprints crisply onto paper fibers!
-        water.g = min(water.g + addedWater * 0.14 * p.porosity, p.porosity);
-        water.ba += pourImpulse * (0.92 + 0.35 * waterMask);
+        float addedWater = p.waterFlux * waterDome * (0.90 + 0.20 * (1.0 - paper.r));
+        water.r = min(water.r + addedWater, 3.2);
+        // Keep front paper dry enough to imprint cleanly!
+        water.g = min(water.g + addedWater * 0.04 * p.porosity, p.porosity * 0.45);
+        water.ba += pourVel;
 
-        float oilPattern = 1.0;
+        // Coherent high-contrast floating oil-on-water membrane (NEVER saturates into a flat pancake!).
+        // Where oilPattern == 0, pure clear water enters and keeps crisp white gaps & bubble pockets alive!
+        uint baseSeed = (p.seed & 0x3Fu) + 17u;
+        float2 pxPos = float2(gid) * 0.032;
+        float wX = fdFbm(pxPos + float2(1.9, 4.3), baseSeed + 101u) - 0.5;
+        float wY = fdFbm(pxPos + float2(-3.2, 7.1), baseSeed + 197u) - 0.5;
+        float2 warped = pxPos + float2(wX, wY) * 3.8;
+
+        float oilTarget = 0.0;
+        float waterGapClear = 0.0;
         if (p.emulsionStyle == 0u) {
-            // "Масло -> в воду": smooth silky floating veil with delicate organic striations & ribbons.
-            float ribbonA = sin(angle * 3.0 + ringPos * 4.8 - p.holdDuration * 2.2 + fineNoise * 4.5);
-            float ribbonB = fdNoise(float2(gid) * 0.045 + float2(p.holdDuration * 0.6), p.seed + 137u);
-            oilPattern = mix(0.28, 1.35, clamp(0.5 + 0.35 * ribbonA + 0.35 * (ribbonB - 0.5), 0.0, 1.0));
+            // "Вуаль / Шёлк" (Oil -> Water): high-contrast dark velvet ribbons + gossamer wisps
+            // + crisp pure-white water gaps + pinpoint mineral droplet speckles!
+            float ringPhase = warped.x * 4.6 + warped.y * 3.4 - p.holdDuration * 0.45;
+            float s1 = sin(ringPhase);
+            float s2 = sin(ringPhase * 2.9 + wY * 5.8);
+            float boldRibbon = smoothstep(0.42, 0.90, s1) * 1.95;
+            float fineSilk = smoothstep(0.62, 0.95, s2) * 1.15;
+            float wisp = smoothstep(0.54, 0.84, fdFbm(warped * 1.45, baseSeed + 311u)) * 0.22;
+            // Pinpoint dark oil micro-speckles ("пыльца" from macro_1 & macro_2!)
+            float speck = smoothstep(0.968, 0.994, fdHash(floor(float2(gid) * 0.60), p.seed + 419u)) * 2.35;
+            oilTarget = clamp(boldRibbon + fineSilk + wisp + speck, 0.0, 2.35);
+            // Clear water pockets between silk bands stay crisp snow-white!
+            waterGapClear = smoothstep(0.18, -0.30, s1) * smoothstep(0.28, 0.0, oilTarget);
         } else {
-            // "Вода -> в масло": buoyant oil droplets, rings, and lace bubbles floating on the puddle!
-            float cellScale = 0.13;
-            float2 cellP = float2(gid) * cellScale + float2(cos(angle), sin(angle)) * (p.holdDuration * 0.8);
-            float bubbleField = fdNoise(cellP, p.seed + 251u);
-            float microBubble = fdNoise(cellP * 2.3, p.seed + 389u);
-            float dropletCore = smoothstep(0.54, 0.82, bubbleField);
-            float ringBubble = smoothstep(0.42, 0.52, microBubble) * smoothstep(0.68, 0.54, microBubble) * 1.4;
-            oilPattern = clamp(dropletCore * 1.55 + ringBubble * 1.1, 0.0, 1.75);
+            // "Пузырьки / Кружево" (Water -> Oil): crisp white water/air bubbles punched cleanly into dark oil!
+            float2 cellP = warped * 2.5;
+            float b1 = fdNoise(cellP, baseSeed + 251u);
+            float b2 = fdNoise(cellP * 2.8, baseSeed + 389u);
+            float skin = smoothstep(0.50, 0.66, b1) * smoothstep(0.32, 0.48, b2) * 1.75;
+            float ringFoam = smoothstep(0.38, 0.45, b2) * smoothstep(0.56, 0.46, b2) * 1.35;
+            float microDrops = smoothstep(0.948, 0.990, fdHash(floor(float2(gid) * 0.55), p.seed + 521u)) * 1.95;
+            oilTarget = clamp(skin + ringFoam + microDrops, 0.0, 2.1);
+            waterGapClear = smoothstep(0.46, 0.24, b1);
         }
 
-        float oilMask = coreMask * oilPattern;
-        float addedOil = p.oilFlux * oilMask;
+        float concScale = mix(0.42, 1.45, clamp(p.oilConcentration, 0.0, 1.0));
+        float desiredOil = oilTarget * concScale * (0.45 + 0.55 * coreMask);
 
-        if (addedOil > 1e-5) {
+        if (waterGapClear > 0.05 && coreMask > 0.05) {
+            // Clear water portion of the cup emulsion gently parts floating oil into crisp marbled voids!
+            oil.r *= exp(-waterGapClear * coreMask * p.waterFlux * 1.4);
+        }
+
+        if (desiredOil > 0.01 && coreMask > 0.01) {
             float prevOil = oil.r;
-            float nextOil = min(prevOil + addedOil, 3.2);
-            float prevSolventMass = prevOil * oil.g;
-            float addedSolventMass = addedOil * p.pigmentS.a;
+            // Approach marbled target film thickness smoothly instead of saturating to a flat solid slab!
+            float injectRate = clamp(p.oilFlux * coreMask * 2.4, 0.0, 0.65);
+            float nextOil = (desiredOil > prevOil)
+                ? mix(prevOil, desiredOil, injectRate)
+                : mix(prevOil, max(prevOil * 0.96, desiredOil), injectRate * 0.35);
+            float addedWeight = max(nextOil - prevOil, 0.0) + injectRate * desiredOil * 0.25;
+            float blend = clamp(addedWeight / max(nextOil + 0.05, 0.05), 0.0, 1.0);
 
-            oil.r = nextOil;
-            oil.g = clamp((prevSolventMass + addedSolventMass) / max(nextOil, 1e-5), 0.04, 0.99);
-            oil.ba += pourImpulse * (0.78 + 0.42 * p.pigmentS.a);
+            oil.r = min(nextOil, 2.4);
+            oil.g = mix(oil.g, p.pigmentS.a, blend);
+            oil.ba += pourVel * 0.95;
 
-            // Pigment concentration scales cleanly from delicate translucent veil to bold dark print.
-            float concScale = mix(0.48, 1.85, clamp(p.oilConcentration, 0.0, 1.0));
-            float pigmentStrength = addedOil * concScale;
-            mK.rgb = min(mK.rgb + p.pigmentK.rgb * pigmentStrength, float3(15.0));
-            mS.rgb = min(mS.rgb + p.pigmentS.rgb * pigmentStrength, float3(15.0));
-
-            float totalMassBefore = mK.r + mK.g + mK.b + mS.r + mS.g + mS.b + 1e-4;
-            float addedMass = (p.pigmentK.r + p.pigmentK.g + p.pigmentK.b
-                             + p.pigmentS.r + p.pigmentS.g + p.pigmentS.b) * pigmentStrength;
-            mS.a = clamp(
-                (mS.a * max(totalMassBefore - addedMass, 0.0) + p.pigmentK.a * addedMass) / max(totalMassBefore, 1e-4),
-                0.0,
-                1.0
-            );
+            mK.rgb = (prevOil > 1e-3) ? mix(mK.rgb, p.pigmentK.rgb, blend) : p.pigmentK.rgb;
+            mS.rgb = (prevOil > 1e-3) ? mix(mS.rgb, p.pigmentS.rgb, blend) : p.pigmentS.rgb;
+            mS.a = (prevOil > 1e-3) ? mix(mS.a, p.pigmentK.a, blend) : p.pigmentK.a;
         }
     } else if (p.mode == 1u) {
-        // MODE 1: Additional pure water pour (creates glossy water pools/rivers that push oil).
-        float addedWater = p.waterFlux * coreMask * (0.85 + 0.30 * (1.0 - paper.r));
-        water.r = min(water.r + addedWater, 3.5);
-        water.g = min(water.g + addedWater * 0.55 * p.porosity, p.porosity);
-        water.ba += pourImpulse * 1.15;
-        oil.ba += pourImpulse * 0.85 * smoothstep(0.01, 0.12, oil.r);
+        // MODE 1: Additional clear water pour (swells pool & pushes floating oil ribbons into wispy arcs!)
+        float addedWater = p.waterFlux * coreMask * (0.90 + 0.20 * (1.0 - paper.r));
+        water.r = min(water.r + addedWater, 3.2);
+        water.g = min(water.g + addedWater * 0.18 * p.porosity, p.porosity);
+        water.ba += pourVel * 1.45;
+        oil.ba += pourVel * 1.35 * smoothstep(0.01, 0.10, oil.r);
     } else if (p.mode == 2u) {
-        // MODE 2: Soft Tissue Paper Blot ("Промакивание салфеткой"):
-        // Rapidly wicks standing surface water, stops sliding, and gently lifts excess thick mobile oil blobs.
-        float blotMask = smoothstep(p.radiusUV * 1.35, 0.0, dist);
+        // MODE 2: Soft Tissue Paper Blot / Roll ("Салфетка")
+        float blotMask = smoothstep(p.radiusUV * 1.45, 0.0, dist);
         blotMask = blotMask * blotMask;
-        float waterAbsorb = exp(-blotMask * 14.0 * max(p.waterFlux, 0.1));
+        float waterAbsorb = exp(-blotMask * 20.0 * max(p.waterFlux, 0.12));
         water.r *= waterAbsorb;
-        water.ba *= (1.0 - blotMask * 0.85);
-        oil.ba *= (1.0 - blotMask * 0.85);
-        // Softly lifts a tiny fraction of thick mobile oil puddles (just like blotting unwanted spots).
-        float oilLift = clamp(blotMask * 0.22 * max(p.waterFlux, 0.1), 0.0, 0.35);
+        water.ba *= (1.0 - blotMask * 0.92);
+        oil.ba *= (1.0 - blotMask * 0.92);
+        float oilLift = clamp(blotMask * 0.28 * max(p.waterFlux, 0.12), 0.0, 0.40);
         oil.r *= (1.0 - oilLift);
-        mK.rgb *= (1.0 - oilLift);
-        mS.rgb *= (1.0 - oilLift);
-    } else if (p.mode == 3u) {
-        // MODE 3: Pure volatile solvent drop (white spirit / turpentine).
-        // Raises local solvent fraction -> strong radial Marangoni crater & lacy pigment rim!
-        float addedSolvent = p.oilFlux * coreMask * 0.85;
-        if (coreMask > 0.005) {
-            float prevOil = oil.r;
-            float nextOil = min(prevOil + addedSolvent * 0.35, 3.0);
-            float prevSolventMass = prevOil * oil.g;
-            oil.r = nextOil;
-            oil.g = clamp((prevSolventMass + addedSolvent) / max(nextOil, 1e-4), 0.15, 0.99);
-            // Explosive outward Marangoni push clearing pigment from the crater center to the rim!
-            float craterPush = p.radialPush * 2.2 * ringPushMask;
-            oil.ba += (radialDir + tangentDir * swirl * 1.5) * craterPush;
-            mK.a = min(mK.a + coreMask * 0.35, 1.0); // surfactant/solvent crater marker
-        }
     }
 
     waterOut.write(water, gid);
@@ -192,18 +280,16 @@ kernel void applyContinuousPour(
     mobileSOut.write(mS, gid);
 }
 
-/// Coupled multi-phase velocity solver:
-/// - Water shallow-film pressure, tilt gravity, grain channels, macro buckle/hammock sag, hydrophobic resist
-/// - Oil+solvent Marangoni spreading, cohesive dewetting (cells/lenses), dynamic viscosity(s),
-///   hydrophobic aquaplaning on water vs dry-paper capillary grab, Saffman-Taylor interfacial perturbation.
+/// High-Energy Isotropic 8-Neighbor Velocity Solver:
+/// Realistic rapid water surges on steep critical tilts (up to 78°), curving 3D paper bends/creases,
+/// hydrostatic puddle growth while held, curl-noise silk branching, and oil-on-water aquaplaning.
 kernel void stepWaterAndOilForces(
     texture2d<float, access::read> paperStaticTex [[texture(0)]],
     texture2d<float, access::read> waterIn [[texture(1)]],
     texture2d<float, access::write> waterOut [[texture(2)]],
     texture2d<float, access::read> oilIn [[texture(3)]],
     texture2d<float, access::write> oilOut [[texture(4)]],
-    texture2d<float, access::read> mobileKIn [[texture(5)]],
-    texture2d<float, access::read> depositKIn [[texture(6)]],
+    texture2d<float, access::read> depositKIn [[texture(5)]],
     constant FluidStepUniforms &u [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -212,213 +298,138 @@ kernel void stepWaterAndOilForces(
     }
 
     int2 c = int2(gid);
-    uint2 L = clampCoord(c + int2(-1,  0), u.gridSize);
-    uint2 R = clampCoord(c + int2( 1,  0), u.gridSize);
-    uint2 D = clampCoord(c + int2( 0, -1), u.gridSize);
-    uint2 U = clampCoord(c + int2( 0,  1), u.gridSize);
-
     float4 paperC = paperStaticTex.read(gid);
-    float hGrainL = paperStaticTex.read(L).r;
-    float hGrainR = paperStaticTex.read(R).r;
-    float hGrainD = paperStaticTex.read(D).r;
-    float hGrainU = paperStaticTex.read(U).r;
-    float2 gradGrain = float2(hGrainR - hGrainL, hGrainU - hGrainD) * 0.5;
+    float2 gradGrain = isotropicGradR(paperStaticTex, c, u.gridSize);
 
     float4 wC = waterIn.read(gid);
-    float4 wL = waterIn.read(L);
-    float4 wR = waterIn.read(R);
-    float4 wD = waterIn.read(D);
-    float4 wU = waterIn.read(U);
-
     float4 oC = oilIn.read(gid);
-    float4 oL = oilIn.read(L);
-    float4 oR = oilIn.read(R);
-    float4 oD = oilIn.read(D);
-    float4 oU = oilIn.read(U);
 
-    float surfC = mobileKIn.read(gid).a;
-    float surfL = mobileKIn.read(L).a;
-    float surfR = mobileKIn.read(R).a;
-    float surfD = mobileKIn.read(D).a;
-    float surfU = mobileKIn.read(U).a;
+    float maxNeighborW;
+    float2 extrapVW, avgVW;
+    sampleIsotropicNeighborhood(waterIn, c, u.gridSize, maxNeighborW, extrapVW, avgVW);
 
-    float depHaloL = depositKIn.read(L).a;
-    float depHaloR = depositKIn.read(R).a;
-    float depHaloD = depositKIn.read(D).a;
-    float depHaloU = depositKIn.read(U).a;
+    float maxNeighborO;
+    float2 extrapVO, avgVO;
+    sampleIsotropicNeighborhood(oilIn, c, u.gridSize, maxNeighborO, extrapVO, avgVO);
 
-    // Physical scale factor: smaller formats (A5) have larger texels per mm -> faster visual flow across sheet.
-    float invScale = clamp(0.22 / max(u.mmPerTexel, 0.05), 0.30, 1.85);
+    float2 gradWater = isotropicGradR(waterIn, c, u.gridSize);
+    float2 gradOil = isotropicGradR(oilIn, c, u.gridSize);
 
-    // Optional macro sheet hammock/buckle slope when free-held without rigid backing board.
+    // Smooth analytic 3D sheet bend / light crease / corner-lift slope (-grad z_sheet).
     float2 uv = (float2(gid) + 0.5) / float2(u.gridSize);
-    float2 centered = uv - 0.5;
-    float2 buckleAccel = float2(0.0);
-    if (u.buckleFactor > 0.001) {
-        // Hammock pulls liquid gently toward the sagging center + subtle paper waves.
-        float2 hammock = -centered * 2.2;
-        float2 ripples = float2(
-            cos(uv.x * 12.566) * cos(uv.y * 6.283),
-            -sin(uv.x * 6.283) * sin(uv.y * 12.566)
-        ) * 0.65;
-        buckleAccel = (hammock + ripples) * u.buckleFactor * 28.0;
-    }
+    float eps = 0.008;
+    float zL = evaluateSheetHeight(uv - float2(eps, 0.0), u.creaseParams, u.cornerLift, u.buckleFactor);
+    float zR = evaluateSheetHeight(uv + float2(eps, 0.0), u.creaseParams, u.cornerLift, u.buckleFactor);
+    float zD = evaluateSheetHeight(uv - float2(0.0, eps), u.creaseParams, u.cornerLift, u.buckleFactor);
+    float zU = evaluateSheetHeight(uv + float2(0.0, eps), u.creaseParams, u.cornerLift, u.buckleFactor);
+    float2 sheetSlope = float2(zR - zL, zU - zD) / (2.0 * eps);
 
-    // Effective planar gravity + shake impulse (in texels / s^2).
-    float2 gravAccel = (u.gravity2D * 145.0 + u.shakeImpulse * 260.0) * invScale + buckleAccel;
+    float invScale = clamp(0.28 / max(u.mmPerTexel, 0.06), 0.45, 2.0);
 
-    // --- 1. WATER VELOCITY UPDATE ---
+    // REALISTIC PHYSICAL GRAVITY ACCELERATION:
+    // On a steep 60°-78° lift, a water wave surges ~300-600 px across the sheet in ~0.8 seconds!
+    float2 gravAccel = (u.gravity2D * 2250.0 + u.shakeImpulse * 3600.0 - sheetSlope * 920.0) * invScale;
+
+    // Divergence-free curl turbulence bends rushing waves into authentic sweeping orchid wings & silk folds!
+    float2 curlField = curlNoise2D(uv * 5.8 + float2(u.time * 0.06, -u.time * 0.04), u.seed + 613u);
+    float2 fineCurl  = curlNoise2D(uv * 15.0 + float2(-u.time * 0.12, u.time * 0.09), u.seed + 827u);
+
+    // --- 1. CARRIER WATER VELOCITY ---
     float2 vW = wC.ba;
     float hw = wC.r;
     float wint = wC.g;
 
     if (hw > 1e-4) {
-        // Hydrostatic head pressure: total liquid height (water + floating oil weight).
-        float2 gradWater = float2(wR.r - wL.r, wU.r - wD.r) * 0.5;
-        float2 gradOil = float2(oR.r - oL.r, oU.r - oD.r) * 0.5;
-        float2 pressureAccel = -(gradWater + 0.55 * gradOil) * 195.0 * invScale;
+        // Balanced thin-film hydraulics: thick centers surge ahead (~1.25x) into dramatic pointed wings
+        // while thin margins flow briskly (~0.42x) and curl gracefully behind without stalling!
+        float depthMobility = mix(0.42, 1.28, smoothstep(0.04, 0.58, hw));
 
-        // Micro-topography pulls shallow water into paper grain valleys.
-        float2 grainAccel = -gradGrain * (34.0 * u.grainAmplitude) * smoothstep(1.2, 0.02, hw);
+        // Hydrostatic expansion head makes held puddles swell briskly & organically outward.
+        float2 pressureAccel = -(gradWater * 1350.0 + gradOil * 220.0) * invScale;
 
-        // Hydrophobic resist: water deflects around already-deposited oil on dry paper.
-        float2 gradResist = float2(depHaloR - depHaloL, depHaloU - depHaloD) * 0.5;
-        float2 resistAccel = -gradResist * 55.0 * (1.0 - u.oilBarrier * 0.4);
+        float2 grainAccel = -gradGrain * (95.0 * u.grainAmplitude) * smoothstep(0.85, 0.02, hw);
 
-        // Contact-line surface tension pinning on dry areas (crisp puddle rims).
-        float wetEase = smoothstep(0.015, 0.14, hw + wint * 0.25);
+        // Divergence-free curl branching splits advancing waves into organic petals & silk swirls!
+        float gravMag = length(gravAccel);
+        float2 organicBranch = curlField * (240.0 + gravMag * 0.56) * (0.35 + 0.65 * smoothstep(0.05, 0.55, hw))
+                             + fineCurl * (75.0 + length(vW) * 0.32);
 
-        vW += (gravAccel * (0.55 + 0.45 * wetEase) + pressureAccel + grainAccel + resistAccel) * u.dt;
+        vW += (gravAccel * depthMobility + pressureAccel + grainAccel + organicBranch) * u.dt;
 
-        // Water viscosity + paper surface friction damping.
-        float waterDrag = mix(1.4, 5.8, paperC.b) * mix(1.5, 0.45, smoothstep(0.05, 0.65, hw));
+        float waterDrag = mix(0.55, 2.2, paperC.b) * mix(1.65, 0.26, smoothstep(0.04, 0.55, hw));
         vW *= exp(-waterDrag * u.dt);
 
-        // Smooth viscous diffusion of water velocity for coherent streams.
-        float2 avgVW = 0.25 * (wL.ba + wR.ba + wD.ba + wU.ba);
-        vW = mix(vW, avgVW, min(0.18, 6.0 * u.dt));
+        vW = mix(vW, avgVW, clamp(8.5 * u.dt, 0.0, 0.22));
+    } else if (maxNeighborW > 1e-4) {
+        float frontMobility = mix(0.45, 1.05, smoothstep(0.03, 0.45, maxNeighborW));
+        float2 frontCurl = curlField * (180.0 + length(gravAccel) * 0.42) * frontMobility;
+        vW = extrapVW * (0.86 + 0.12 * smoothstep(0.03, 0.45, maxNeighborW))
+           + (gravAccel * 0.92 * frontMobility - gradWater * 1050.0 * invScale + frontCurl) * u.dt;
     } else {
         vW = float2(0.0);
     }
 
-    // --- 2. OIL + SOLVENT INTERFACIAL VELOCITY UPDATE ---
+    // --- 2. FLOATING IMMISCIBLE OIL MEMBRANE VELOCITY ---
     float2 vO = oC.ba;
     float ho = oC.r;
-    float solv = oC.g;
+    float looseness = oC.g;
 
     if (ho > 1e-4) {
-        // Dynamic oil viscosity grows exponentially as volatile solvent evaporates!
-        float effVisc = clamp(u.baseOilViscosity * 0.55 + (1.0 - solv) * 0.72, 0.05, 1.35);
-        float mobility = exp(-2.35 * effVisc); // high for watery solvent, low for thick honey
+        float waterRide = smoothstep(0.02, 0.20, hw);
 
-        // Hydrophobic aquaplaning factor:
-        // Free water underneath -> near-zero paper friction, oil surfs on water!
-        // Damp pores -> smooth controlled glide. Dry pores -> strong capillary lock!
-        float mirrorGlide = smoothstep(0.04, 0.30, hw);
-        float poreBarrier = smoothstep(0.08, 0.42, wint);
-        float aquaplane = max(mirrorGlide, poreBarrier * 0.65);
+        // Delicate Marangoni surface glide + cohesive oil-water segregation.
+        float2 marangoni = -gradOil * (160.0 * u.marangoniStrength * u.surfaceTensionScale * looseness) * waterRide * invScale;
+        float rimBand = smoothstep(0.02, 0.14, ho) * smoothstep(0.80, 0.18, ho);
+        float2 cohesion = gradOil * (95.0 * u.cohesionStrength * (1.05 - 0.45 * looseness) * rimBand) * waterRide * invScale;
 
-        // Hydrostatic self-leveling of oil layer.
-        float2 gradOil = float2(oR.r - oL.r, oU.r - oD.r) * 0.5;
-        float2 gradWater = float2(wR.r - wL.r, wU.r - wD.r) * 0.5;
-        float2 oilPressure = -(gradOil * (95.0 + 90.0 * solv) + gradWater * 45.0 * mirrorGlide) * invScale;
+        // Fine silk-ribbon shear curls inside the floating oil skin!
+        float2 silkShear = fineCurl * (65.0 + length(vW) * 0.32) * waterRide;
 
-        // MARANGONI SPREADING FORCE:
-        // Thin solvent-rich oil film over water is pulled rapidly outward by water's high surface tension!
-        float2 gradSolventHead = float2(
-            oR.r * (0.25 + 1.65 * oR.g) - oL.r * (0.25 + 1.65 * oL.g),
-            oU.r * (0.25 + 1.65 * oU.g) - oD.r * (0.25 + 1.65 * oD.g)
-        ) * 0.5;
-        float2 gradSurf = float2(surfR - surfL, surfU - surfD) * 0.5;
-        float marangoniEnv = (0.20 + 0.80 * mirrorGlide) * u.marangoniStrength * u.surfaceTensionScale;
-        float2 marangoniAccel = (-gradSolventHead * (115.0 * solv) - gradSurf * 220.0) * marangoniEnv * invScale;
+        float2 oilAccel = gravAccel * (0.14 + 0.86 * waterRide)
+                        - gradWater * (280.0 * waterRide * invScale)
+                        + marangoni
+                        + cohesion
+                        + silkShear;
 
-        // COHESIVE DEWETTING / CELL-SHARPENING (Cahn-Hilliard inspired):
-        // Higher viscosity + oil-water boundary pulls thin rims back into crisp lenses & marble veins.
-        float lapOil = (oL.r + oR.r + oD.r + oU.r - 4.0 * ho);
-        float rimBand = smoothstep(0.01, 0.10, ho) * smoothstep(0.65, 0.14, ho);
-        float cohesionWeight = u.cohesionStrength * (1.0 - 0.68 * solv) * (0.35 + 0.65 * mirrorGlide) * rimBand;
-        // Pulls rim gently uphill toward thicker oil ridges while curvature term prevents sharp noise spikes.
-        float2 cohesionAccel = (gradOil * 82.0 + gradOil * clamp(-lapOil * 3.0, -1.5, 1.5) * 18.0)
-                             * cohesionWeight * invScale;
+        vO += oilAccel * u.dt;
 
-        // SAFFMAN-TAYLOR INTERFACIAL PERTURBATION:
-        // Subtle organic fingering when low-viscosity water/solvent shears against viscous oil rims.
-        float2 shearNoise = float2(
-            fdNoise(uv * 24.0 + float2(u.time * 0.18, 0.0), u.seed + 701u) - 0.5,
-            fdNoise(uv * 24.0 + float2(0.0, u.time * 0.18), u.seed + 809u) - 0.5
-        );
-        float interfaceMask = smoothstep(0.02, 0.25, length(gradOil) * 6.0);
-        float2 fingeringAccel = shearNoise * (32.0 * interfaceMask * (0.4 + 0.6 * mirrorGlide)) * invScale;
+        // Floating oil membrane surfs smoothly on top of the clear carrier water wave!
+        vO = mix(vO, vW * (0.94 + 0.10 * looseness), clamp(waterRide * 22.0 * u.dt, 0.0, 0.88));
 
-        // Grain topography drags oil around fiber crests.
-        float2 grainOilAccel = -gradGrain * (24.0 * u.grainAmplitude) * (1.0 - 0.65 * mirrorGlide);
+        // When water recedes, oil locks swiftly onto paper fibers.
+        float dryStopDrag = mix(20.0, 0.75, waterRide) * (0.55 + 0.75 * paperC.b);
+        vO *= exp(-(dryStopDrag + u.baseOilViscosity * 1.8) * u.dt);
 
-        float2 totalOilAccel = (gravAccel * (0.35 + 0.65 * aquaplane)
-                              + oilPressure
-                              + marangoniAccel
-                              + cohesionAccel
-                              + fingeringAccel
-                              + grainOilAccel) * (0.28 + 0.72 * mobility);
-
-        vO += totalOilAccel * u.dt;
-
-        // Oil floats on moving water stream (hydrophobic coupling).
-        float waterCoupling = mirrorGlide * (3.2 + 4.5 * mobility) * u.dt;
-        vO = mix(vO, vW, clamp(waterCoupling, 0.0, 0.65));
-
-        // Paper friction: tiny while aquaplaning on water, high when grabbing dry paper!
-        float dryGrabDrag = mix(14.0, 1.2, aquaplane) * (0.45 + 0.85 * paperC.b);
-        float internalViscDrag = 1.6 + 6.5 * effVisc;
-        vO *= exp(-(dryGrabDrag + internalViscDrag) * u.dt);
-
-        // Coherent viscous momentum blending.
-        float2 avgVO = 0.25 * (oL.ba + oR.ba + oD.ba + oU.ba);
-        vO = mix(vO, avgVO, clamp((3.5 + 8.0 * effVisc) * u.dt, 0.0, 0.35));
+        vO = mix(vO, avgVO, clamp(8.0 * u.dt, 0.0, 0.22));
+    } else if (maxNeighborO > 1e-4) {
+        float localWaterRide = smoothstep(0.02, 0.18, max(hw, maxNeighborW));
+        vO = mix(extrapVO * 0.96, vW, 0.55 * localWaterRide);
     } else {
         vO = float2(0.0);
     }
 
-    // Strict CFL safety clamp: ensures |v| * dt <= 0.21 texels/substep -> guaranteed positivity & zero NaNs.
-    float maxSpeed = 0.21 / max(u.dt, 1e-4);
-    float speedW = length(vW);
-    if (speedW > maxSpeed) { vW *= (maxSpeed / speedW); }
-    float speedO = length(vO);
-    if (speedO > maxSpeed) { vO *= (maxSpeed / speedO); }
-
-    // Boundary no-outflow damping right at the sheet edge (or allow gentle drain when drainFactor > 0).
-    if (u.drainFactor < 0.01) {
-        if (gid.x <= 1u && vW.x < 0.0) { vW.x = 0.0; }
-        if (gid.x >= u.gridSize.x - 2u && vW.x > 0.0) { vW.x = 0.0; }
-        if (gid.y <= 1u && vW.y < 0.0) { vW.y = 0.0; }
-        if (gid.y >= u.gridSize.y - 2u && vW.y > 0.0) { vW.y = 0.0; }
-
-        if (gid.x <= 1u && vO.x < 0.0) { vO.x = 0.0; }
-        if (gid.x >= u.gridSize.x - 2u && vO.x > 0.0) { vO.x = 0.0; }
-        if (gid.y <= 1u && vO.y < 0.0) { vO.y = 0.0; }
-        if (gid.y >= u.gridSize.y - 2u && vO.y > 0.0) { vO.y = 0.0; }
-    }
+    // Strictly below 1.0 texel/substep so the 1-pixel free-surface frontier NEVER clips waves into a flat wall!
+    // Paired with 6 substeps/frame -> up to 5.7 texels/frame (~340-680 px/sec) with 100% organic pointed tongues!
+    float maxSpeed = 0.95 / max(u.dt, 1e-4);
+    float sW = length(vW);
+    if (sW > maxSpeed) { vW *= (maxSpeed / sW); }
+    float sO = length(vO);
+    if (sO > maxSpeed) { vO *= (maxSpeed / sO); }
 
     waterOut.write(float4(wC.r, wC.g, vW.x, vW.y), gid);
     oilOut.write(float4(oC.r, oC.g, vO.x, vO.y), gid);
 }
 
-/// Finite-volume mass-conserving advection + capillary absorption + differential evaporation
-/// + mineral sedimentation + dry-paper/drain deposition ("посадка").
-kernel void advectAndDeposit(
-    texture2d<float, access::read> paperStaticTex [[texture(0)]],
-    texture2d<float, access::read> waterIn [[texture(1)]],
-    texture2d<float, access::write> waterOut [[texture(2)]],
-    texture2d<float, access::read> oilIn [[texture(3)]],
-    texture2d<float, access::write> oilOut [[texture(4)]],
-    texture2d<float, access::read> mobileKIn [[texture(5)]],
-    texture2d<float, access::write> mobileKOut [[texture(6)]],
-    texture2d<float, access::read> mobileSIn [[texture(7)]],
-    texture2d<float, access::write> mobileSOut [[texture(8)]],
-    texture2d<float, access::read> depositKIn [[texture(9)]],
-    texture2d<float, access::write> depositKOut [[texture(10)]],
-    texture2d<float, access::read> depositSIn [[texture(11)]],
-    texture2d<float, access::write> depositSOut [[texture(12)]],
+/// Pass 2A: Forward Semi-Lagrangian Prediction (phi_hat(x) = sample(x - v * dt)).
+kernel void advectPredict(
+    texture2d<float, access::sample> waterIn [[texture(0)]],
+    texture2d<float, access::write> waterHat [[texture(1)]],
+    texture2d<float, access::sample> oilIn [[texture(2)]],
+    texture2d<float, access::write> oilHat [[texture(3)]],
+    texture2d<float, access::sample> mobileKIn [[texture(4)]],
+    texture2d<float, access::write> mobileKHat [[texture(5)]],
+    texture2d<float, access::sample> mobileSIn [[texture(6)]],
+    texture2d<float, access::write> mobileSHat [[texture(7)]],
     constant FluidStepUniforms &u [[buffer(0)]],
     uint2 gid [[thread_position_in_grid]]
 ) {
@@ -426,201 +437,188 @@ kernel void advectAndDeposit(
         return;
     }
 
+    constexpr sampler linZero(coord::normalized, address::clamp_to_zero, filter::linear);
+    float2 invSize = 1.0 / float2(u.gridSize);
+    float2 uv = (float2(gid) + 0.5) * invSize;
+
+    float4 wC = waterIn.read(gid);
+    float4 oC = oilIn.read(gid);
+
+    float2 backUV_W = uv - wC.ba * u.dt * invSize;
+    float4 wSample = waterIn.sample(linZero, backUV_W);
+    waterHat.write(float4(max(0.0, wSample.r), wC.g, wSample.b, wSample.a), gid);
+
+    float2 backUV_O = uv - oC.ba * u.dt * invSize;
+    float4 oSample = oilIn.sample(linZero, backUV_O);
+    float4 kSample = mobileKIn.sample(linZero, backUV_O);
+    float4 sSample = mobileSIn.sample(linZero, backUV_O);
+
+    oilHat.write(max(float4(0.0, 0.0, -1e5, -1e5), oSample), gid);
+    mobileKHat.write(max(float4(0.0), kSample), gid);
+    mobileSHat.write(max(float4(0.0), sSample), gid);
+}
+
+/// Pass 2B: Sharp Bounded MacCormack Correction + Intensive Pigment Transport (ZERO color wash-out!)
+/// + Crisp Meniscus Petal Rim Contour + Layered Translucent Dry-Paper Imprinting.
+kernel void advectCorrectAndDeposit(
+    texture2d<float, access::read> paperStaticTex [[texture(0)]],
+    texture2d<float, access::read> waterOrig [[texture(1)]],
+    texture2d<float, access::sample> waterHat [[texture(2)]],
+    texture2d<float, access::write> waterOut [[texture(3)]],
+    texture2d<float, access::read> oilOrig [[texture(4)]],
+    texture2d<float, access::sample> oilHat [[texture(5)]],
+    texture2d<float, access::write> oilOut [[texture(6)]],
+    texture2d<float, access::read> mobileKOrig [[texture(7)]],
+    texture2d<float, access::sample> mobileKHat [[texture(8)]],
+    texture2d<float, access::write> mobileKOut [[texture(9)]],
+    texture2d<float, access::read> mobileSOrig [[texture(10)]],
+    texture2d<float, access::sample> mobileSHat [[texture(11)]],
+    texture2d<float, access::write> mobileSOut [[texture(12)]],
+    texture2d<float, access::read> depositKIn [[texture(13)]],
+    texture2d<float, access::write> depositKOut [[texture(14)]],
+    texture2d<float, access::read> depositSIn [[texture(15)]],
+    texture2d<float, access::write> depositSOut [[texture(16)]],
+    constant FluidStepUniforms &u [[buffer(0)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.gridSize.x || gid.y >= u.gridSize.y) {
+        return;
+    }
+
+    constexpr sampler linZero(coord::normalized, address::clamp_to_zero, filter::linear);
+    float2 invSize = 1.0 / float2(u.gridSize);
+    float2 uv = (float2(gid) + 0.5) * invSize;
     int2 c = int2(gid);
-    uint2 L = clampCoord(c + int2(-1,  0), u.gridSize);
-    uint2 R = clampCoord(c + int2( 1,  0), u.gridSize);
-    uint2 D = clampCoord(c + int2( 0, -1), u.gridSize);
-    uint2 U = clampCoord(c + int2( 0,  1), u.gridSize);
 
     float4 paper = paperStaticTex.read(gid);
 
-    // --- 1. CONSERVATIVE FINITE-VOLUME WATER FLUX ---
-    float4 wC = waterIn.read(gid);
-    float4 wL = waterIn.read(L);
-    float4 wR = waterIn.read(R);
-    float4 wD = waterIn.read(D);
-    float4 wU = waterIn.read(U);
+    // --- 1. SHARP MACCORMACK WATER ADVECTION ---
+    float4 wOld = waterOrig.read(gid);
+    float4 wHatC = waterHat.read(gid);
+    float2 fwdUV_W = uv + wOld.ba * u.dt * invSize;
+    float4 wRev = waterHat.sample(linZero, fwdUV_W);
 
-    float uwR = 0.5 * (wC.b + wR.b) * u.dt;
-    float uwL = 0.5 * (wC.b + wL.b) * u.dt;
-    float vwU = 0.5 * (wC.a + wU.a) * u.dt;
-    float vwD = 0.5 * (wC.a + wD.a) * u.dt;
+    float4 wMin, wMax;
+    float2 backPx_W = (float2(gid) + 0.5) - wOld.ba * u.dt;
+    sampleMinMax4(waterOrig, backPx_W, u.gridSize, wMin, wMax);
 
-    float outWR = max(uwR, 0.0);
-    float outWL = max(-uwL, 0.0);
-    float outWU = max(vwU, 0.0);
-    float outWD = max(-vwD, 0.0);
-    float sumOutW = outWR + outWL + outWU + outWD;
-    float scaleOutW = (sumOutW > 0.85) ? (0.85 / sumOutW) : 1.0;
+    float nextHW = clamp(wHatC.r + 0.5 * (wOld.r - wRev.r), wMin.r, wMax.r);
+    float2 nextVW = clamp(wHatC.ba + 0.5 * (wOld.ba - wRev.ba), wMin.ba, wMax.ba);
 
-    float inWR = max(-uwR, 0.0) * wR.r;
-    float inWL = max(uwL, 0.0) * wL.r;
-    float inWU = max(-vwU, 0.0) * wU.r;
-    float inWD = max(vwD, 0.0) * wD.r;
+    // --- 2. RAZOR-SHARP MACCORMACK OIL FILM & INTENSIVE PIGMENT ADVECTION ---
+    float4 oOld = oilOrig.read(gid);
+    float4 oHatC = oilHat.read(gid);
+    float4 kOld = mobileKOrig.read(gid);
+    float4 kHatC = mobileKHat.read(gid);
+    float4 sOld = mobileSOrig.read(gid);
+    float4 sHatC = mobileSHat.read(gid);
 
-    float nextHW = max(0.0, wC.r * (1.0 - sumOutW * scaleOutW) + (inWR + inWL + inWU + inWD));
+    float2 fwdUV_O = uv + oOld.ba * u.dt * invSize;
+    float4 oRev = oilHat.sample(linZero, fwdUV_O);
+    float4 kRev = mobileKHat.sample(linZero, fwdUV_O);
+    float4 sRev = mobileSHat.sample(linZero, fwdUV_O);
 
-    // --- 2. CONSERVATIVE FINITE-VOLUME OIL + SOLVENT + PIGMENT FLUX ---
-    float4 oC = oilIn.read(gid);
-    float4 oL = oilIn.read(L);
-    float4 oR = oilIn.read(R);
-    float4 oD = oilIn.read(D);
-    float4 oU = oilIn.read(U);
+    float2 backPx_O = (float2(gid) + 0.5) - oOld.ba * u.dt;
+    float4 oMin, oMax, kMin, kMax, sMin, sMax;
+    sampleMinMax4(oilOrig, backPx_O, u.gridSize, oMin, oMax);
+    sampleMinMax4(mobileKOrig, backPx_O, u.gridSize, kMin, kMax);
+    sampleMinMax4(mobileSOrig, backPx_O, u.gridSize, sMin, sMax);
 
-    float4 mKC = mobileKIn.read(gid);
-    float4 mKL = mobileKIn.read(L);
-    float4 mKR = mobileKIn.read(R);
-    float4 mKD = mobileKIn.read(D);
-    float4 mKU = mobileKIn.read(U);
+    // Gentle stretch thinning on oil film thickness ONLY (mobileK/S intensive color NEVER washes out!).
+    float divO = 0.5 * ((oilOrig.read(clampCoord(c + int2(1, 0), u.gridSize)).b
+                       - oilOrig.read(clampCoord(c + int2(-1, 0), u.gridSize)).b)
+                      + (oilOrig.read(clampCoord(c + int2(0, 1), u.gridSize)).a
+                       - oilOrig.read(clampCoord(c + int2(0, -1), u.gridSize)).a));
+    float stretchThinO = clamp(1.0 - max(divO, 0.0) * u.dt * 0.08, 0.96, 1.0);
 
-    float4 mSC = mobileSIn.read(gid);
-    float4 mSL = mobileSIn.read(L);
-    float4 mSR = mobileSIn.read(R);
-    float4 mSD = mobileSIn.read(D);
-    float4 mSU = mobileSIn.read(U);
+    float nextHO = clamp(oHatC.r + 0.5 * (oOld.r - oRev.r), oMin.r, oMax.r) * stretchThinO;
+    float nextLoose = clamp(oHatC.g + 0.5 * (oOld.g - oRev.g), oMin.g, oMax.g);
+    float2 nextVO = clamp(oHatC.ba + 0.5 * (oOld.ba - oRev.ba), oMin.ba, oMax.ba);
 
-    float uoR = 0.5 * (oC.b + oR.b) * u.dt;
-    float uoL = 0.5 * (oC.b + oL.b) * u.dt;
-    float voU = 0.5 * (oC.a + oU.a) * u.dt;
-    float voD = 0.5 * (oC.a + oD.a) * u.dt;
+    // Pure intensive pigment color stays saturated & vivid across 500+ px of travel!
+    float4 nextMK = clamp(kHatC + 0.5 * (kOld - kRev), kMin, kMax);
+    float4 nextMS = clamp(sHatC + 0.5 * (sOld - sRev), sMin, sMax);
+    nextMS.a = clamp(sHatC.a, 0.0, 1.0);
 
-    float outOR = max(uoR, 0.0);
-    float outOL = max(-uoL, 0.0);
-    float outOU = max(voU, 0.0);
-    float outOD = max(-voD, 0.0);
-    float sumOutO = outOR + outOL + outOU + outOD;
-    float scaleOutO = (sumOutO > 0.85) ? (0.85 / sumOutO) : 1.0;
-    float keepO = 1.0 - sumOutO * scaleOutO;
-
-    float fInR = max(-uoR, 0.0);
-    float fInL = max(uoL, 0.0);
-    float fInU = max(-voU, 0.0);
-    float fInD = max(voD, 0.0);
-
-    float nextHO = max(0.0, oC.r * keepO + fInR * oR.r + fInL * oL.r + fInU * oU.r + fInD * oD.r);
-
-    // Conserve volatile solvent mass M_s = h_o * s
-    float nextSolventMass = max(0.0,
-        (oC.r * oC.g) * keepO
-        + fInR * (oR.r * oR.g)
-        + fInL * (oL.r * oL.g)
-        + fInU * (oU.r * oU.g)
-        + fInD * (oD.r * oD.g)
-    );
-    float nextSolv = (nextHO > 1e-5) ? clamp(nextSolventMass / nextHO, 0.02, 0.99) : 0.0;
-
-    // Transport Kubelka-Munk optical depths (K*d, S*d) identically to oil mass!
-    float4 nextMK = max(float4(0.0), mKC * keepO + fInR * mKR + fInL * mKL + fInU * mKU + fInD * mKD);
-    float4 nextMS = max(float4(0.0), mSC * keepO + fInR * mSR + fInL * mSL + fInU * mSU + fInD * mSD);
-
-    // Weighted average for heavy mineral fraction (stored in mS.a)
-    float heavyMass = mSC.a * oC.r * keepO
-                    + fInR * mSR.a * oR.r
-                    + fInL * mSL.a * oL.r
-                    + fInU * mSU.a * oU.r
-                    + fInD * mSD.a * oD.r;
-    nextMS.a = (nextHO > 1e-5) ? clamp(heavyMass / nextHO, 0.0, 1.0) : 0.0;
-
-    // --- 3. CAPILLARY ABSORPTION & DIFFERENTIAL EVAPORATION ---
-    // Large-format sheets dry slightly faster near physical margins.
-    float2 uv = (float2(gid) + 0.5) / float2(u.gridSize);
+    // --- 3. CAPILLARY ABSORPTION, WATER DRAIN & EVAPORATION ---
     float edgeDist = min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y));
-    float edgeDryBoost = 1.0 + smoothstep(0.14, 0.0, edgeDist) * clamp(u.mmPerTexel * 1.4, 0.15, 0.85);
+    float edgeDryBoost = 1.0 + smoothstep(0.12, 0.0, edgeDist) * clamp(u.mmPerTexel * 1.2, 0.15, 0.75);
 
-    // Water soaks into dry porous paper (high on cotton, 0 on Yupo).
-    float nextWInt = wC.g;
+    float nextWInt = wOld.g;
     if (nextHW > 1e-4 && paper.g > 0.005) {
         float poreRoom = max(0.0, paper.g - nextWInt);
-        float soak = min(nextHW, poreRoom) * (0.28 * paper.g) * u.dt;
+        float soak = min(nextHW, poreRoom) * (0.10 * paper.g) * u.dt;
         nextHW = max(0.0, nextHW - soak);
-        nextWInt = min(paper.g, nextWInt + soak * 1.35);
+        nextWInt = min(paper.g, nextWInt + soak * 1.15);
     }
 
-    // Optional active water drain ("Слить воду") gently pulls free surface water off the sheet.
     if (u.drainFactor > 0.001) {
-        nextHW *= exp(-u.drainFactor * 3.8 * u.dt);
+        nextHW *= exp(-u.drainFactor * 4.2 * u.dt);
     }
 
-    // Natural evaporation (boosted smoothly when user triggers "Подсушить").
-    float waterEvap = 0.009 * u.waterEvapRate * u.fastDryBoost * edgeDryBoost * u.dt;
+    float waterEvap = 0.006 * u.waterEvapRate * u.fastDryBoost * edgeDryBoost * u.dt;
     nextHW = max(0.0, nextHW - waterEvap);
-    if (nextHW < 0.015) {
+    if (nextHW < 0.012) {
         nextWInt = max(0.0, nextWInt - waterEvap * 0.45);
     }
 
-    // Volatile solvent evaporates faster than water -> paint gradually thickens as it flows!
     if (nextHO > 1e-4) {
-        float thinBoost = mix(1.8, 0.75, smoothstep(0.02, 0.45, nextHO));
-        float solvEvap = 0.038 * u.solventEvapRate * u.fastDryBoost * thinBoost * edgeDryBoost * u.dt;
-        float lostSolvent = min(nextSolv * 0.92, solvEvap);
-        nextSolv = max(0.02, nextSolv - lostSolvent);
-        // Tiny film shrinkage as solvent leaves.
-        nextHO = max(0.0, nextHO * (1.0 - lostSolvent * 0.12));
+        float evap = 0.010 * u.solventEvapRate * u.fastDryBoost * edgeDryBoost * u.dt;
+        nextLoose = max(0.12, nextLoose - evap);
     }
 
-    // Decay surfactant/solvent crater impulse gradually.
-    nextMK.a *= exp(-1.6 * u.dt);
-
-    // --- 4. IMPRINTING, SEDIMENTATION & DEPOSITION ("ОТПЕЧАТОК ПОТОКА НА БУМАГЕ") ---
+    // --- 4. CRISP SILK & PETAL-CONTOUR IMPRINTING ON DRY PAPER ("ОТПЕЧАТОК ПОТОКА") ---
     float4 depK = depositKIn.read(gid);
     float4 depS = depositSIn.read(gid);
 
     if (nextHO > 1e-4) {
-        // Paper receptivity: DRY front pores strongly accept oil imprinting (Arches masterclass!),
-        // whereas pre-wetted front pores ("лицевая сторона мокрая") block oil from imprinting!
-        float frontDryReceptivity = 1.0 - smoothstep(0.18, 0.68, nextWInt);
+        float frontReceptive = 1.0 - smoothstep(0.28, 0.78, nextWInt);
 
-        // 1) Rolling-puddle monotype imprint: as floating oil sweeps across receptive dry fibers
-        //    (especially at thin contact rims and moving flow fronts), it stamps crisp silky veils & bubbles!
-        float flowSpeed = length(oC.ba);
-        float thinFilmContact = smoothstep(0.85, 0.04, nextHW) * (0.35 + 0.65 * smoothstep(0.0, 22.0, flowSpeed));
-        float imprintRate = frontDryReceptivity * (0.28 + 0.95 * paper.g) * thinFilmContact * (0.65 + 0.55 * nextSolv);
+        // Strong meniscus contour boost right along every advancing wave edge & dark silk fold!
+        float oilEdgeGrad = length(isotropicGradR(oilOrig, c, u.gridSize));
+        float waterEdgeGrad = length(isotropicGradR(waterOrig, c, u.gridSize));
+        float meniscusContour = 1.0 + clamp(oilEdgeGrad * 11.0 + waterEdgeGrad * 5.5, 0.0, 4.5);
 
-        // 2) Direct dry-paper grab when no standing water cushion remains.
-        float directDryness = 1.0 - smoothstep(0.02, 0.22, nextHW + nextWInt * 0.9);
-        float dryGrabRate = directDryness * (0.65 + 1.65 * paper.g) * (1.0 + 0.5 * nextSolv);
+        float speed = length(nextVO);
+        float waveImprint = frontReceptive * (0.26 + 0.85 * paper.g)
+                          * (0.20 + 0.80 * smoothstep(8.0, 130.0, speed))
+                          * meniscusContour;
 
-        // 3) Heavy mineral sedimentation into paper grain valleys (granulation!).
-        float valleyTrap = 0.45 + 1.15 * (1.0 - paper.r) * (0.3 + u.grainAmplitude);
-        float sedimentRate = nextMS.a * valleyTrap * 0.18 * (1.0 - smoothstep(0.18, 1.2, nextHW) * 0.60);
+        float waterGone = 1.0 - smoothstep(0.015, 0.14, nextHW);
+        float dryLock = waterGone * (0.95 + 1.85 * paper.g);
 
-        // 4) Landing when water drains, is blotted by tissue, or user fast-dries the sheet.
-        float landingRate = (u.drainFactor > 0.01 || u.fastDryBoost > 1.5)
-                          ? smoothstep(0.24, 0.01, nextHW) * (0.85 * u.drainFactor + 0.48 * (u.fastDryBoost - 1.0))
-                          : 0.0;
+        float valleyTrap = 0.35 + 1.25 * (1.0 - paper.r) * (0.3 + u.grainAmplitude);
+        float sediment = nextMS.a * valleyTrap * 0.15;
 
-        float depositFrac = clamp((imprintRate + dryGrabRate + sedimentRate + landingRate) * u.dt, 0.0, 0.42);
+        float landing = (u.drainFactor > 0.01 || u.fastDryBoost > 1.5)
+                      ? smoothstep(0.30, 0.01, nextHW) * (1.0 * u.drainFactor + 0.55 * (u.fastDryBoost - 1.0))
+                      : 0.0;
+
+        float depositFrac = clamp((waveImprint + dryLock + sediment + landing) * u.dt, 0.0, 0.32);
 
         if (depositFrac > 1e-5) {
-            depK.rgb = min(depK.rgb + nextMK.rgb * depositFrac, float3(16.0));
-            depS.rgb = min(depS.rgb + nextMS.rgb * depositFrac, float3(16.0));
+            // Deposited optical depth preserves full rich velvet contrast on dark veins & airy wisps on thin wings!
+            float depositedOil = nextHO * depositFrac * 0.92;
+            depK.rgb = min(depK.rgb + nextMK.rgb * depositedOil, float3(5.6));
+            depS.rgb = min(depS.rgb + nextMS.rgb * depositedOil, float3(5.6));
 
-            // Realistic oil halo on unprimed cotton/cellulose (suppressed on Oil Paper & Yupo!).
-            float soakStrength = (1.0 - u.oilBarrier) * directDryness * depositFrac * nextHO * (0.5 + nextSolv);
-            depK.a = min(depK.a + soakStrength * 1.6, 1.0);
+            float soakStrength = (1.0 - u.oilBarrier) * waterGone * depositedOil;
+            depK.a = min(depK.a + soakStrength * 1.4, 1.0);
 
-            // Binder-starvation ("меление") when ultra-high-solvent oil lands dry.
-            float chalk = smoothstep(0.78, 0.96, nextSolv) * depositFrac * 1.4;
-            depS.a = min(depS.a + chalk, 1.0);
-
-            // Strict pigment conservation: imprinted pigment leaves the floating oil pool.
-            float rem = 1.0 - depositFrac;
-            nextMK.rgb *= rem;
-            nextMS.rgb *= rem;
-            nextHO *= (1.0 - depositFrac * 0.80);
+            nextHO *= (1.0 - depositFrac * 0.52);
         }
     }
 
-    // Clamp tiny numerical dust cleanly to zero.
-    if (nextHO < 1e-5) {
+    if (nextHO < 1e-4) {
         nextHO = 0.0;
-        nextSolv = 0.0;
+        nextLoose = 0.0;
+        nextVO = float2(0.0);
         nextMK = float4(0.0);
         nextMS = float4(0.0);
     }
 
-    waterOut.write(float4(min(nextHW, 3.5), clamp(nextWInt, 0.0, 1.0), wC.b, wC.a), gid);
-    oilOut.write(float4(min(nextHO, 3.5), nextSolv, oC.b, oC.a), gid);
+    waterOut.write(float4(min(nextHW, 3.2), clamp(nextWInt, 0.0, 1.0), nextVW.x, nextVW.y), gid);
+    oilOut.write(float4(min(nextHO, 2.4), nextLoose, nextVO.x, nextVO.y), gid);
     mobileKOut.write(nextMK, gid);
     mobileSOut.write(nextMS, gid);
     depositKOut.write(depK, gid);

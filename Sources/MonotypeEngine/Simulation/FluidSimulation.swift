@@ -1,4 +1,5 @@
 import Foundation
+import CoreGraphics
 import Metal
 import MetalKit
 import simd
@@ -54,7 +55,8 @@ public struct ActivePourInput: Equatable, Sendable {
     }
 }
 
-/// Multi-phase GPU fluid simulation engine (Water + Oil+Solvent + Kubelka-Munk Pigments + Paper Substrate).
+/// Multi-phase GPU fluid simulation engine (Water + Non-Miscible Floating Oil Membrane
+/// + 2nd-Order Sharp MacCormack Advection + 3D Sheet Creases/Corner Lifts + Kubelka-Munk Optics).
 public final class FluidSimulation {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
@@ -62,6 +64,7 @@ public final class FluidSimulation {
     public private(set) var paperConfig: PaperConfiguration
     public private(set) var physicsParams: PhysicsParameters
     public private(set) var tilt: TiltVector = .flat
+    public private(set) var sheetBend: SheetBendState = .flat
     public private(set) var gridWidth: Int = 0
     public private(set) var gridHeight: Int = 0
     public private(set) var lastSheetRect: SIMD4<Float> = SIMD4<Float>(0.2, 0.08, 0.6, 0.84)
@@ -75,7 +78,8 @@ public final class FluidSimulation {
     private let initFluidPipeline: MTLComputePipelineState
     private let pourPipeline: MTLComputePipelineState
     private let forceStepPipeline: MTLComputePipelineState
-    private let advectDepositPipeline: MTLComputePipelineState
+    private let advectPredictPipeline: MTLComputePipelineState
+    private let advectCorrectPipeline: MTLComputePipelineState
     private let renderPipeline: MTLRenderPipelineState
 
     // Static paper substrate
@@ -94,6 +98,12 @@ public final class FluidSimulation {
     private var depositKB: MTLTexture?
     private var depositSA: MTLTexture?
     private var depositSB: MTLTexture?
+
+    // MacCormack predictor scratch textures (eliminates numerical blur!)
+    private var waterHat: MTLTexture?
+    private var oilHat: MTLTexture?
+    private var mobileKHat: MTLTexture?
+    private var mobileSHat: MTLTexture?
 
     private var waterOilPing: Int = 0
     private var mobilePing: Int = 0
@@ -138,10 +148,15 @@ public final class FluidSimulation {
             library: shaders.dynamicsLibrary,
             functionName: "stepWaterAndOilForces"
         )
-        self.advectDepositPipeline = try shaders.makeComputePipeline(
+        self.advectPredictPipeline = try shaders.makeComputePipeline(
             device: metalDevice,
             library: shaders.dynamicsLibrary,
-            functionName: "advectAndDeposit"
+            functionName: "advectPredict"
+        )
+        self.advectCorrectPipeline = try shaders.makeComputePipeline(
+            device: metalDevice,
+            library: shaders.dynamicsLibrary,
+            functionName: "advectCorrectAndDeposit"
         )
 
         let renderDesc = MTLRenderPipelineDescriptor()
@@ -166,7 +181,7 @@ public final class FluidSimulation {
     private var depositSSrc: MTLTexture? { depositPing == 0 ? depositSA : depositSB }
     private var depositSDst: MTLTexture? { depositPing == 0 ? depositSB : depositSA }
 
-    /// Rebuilds textures (if format changed) and regenerates paper substrate + clean wetness fields.
+    /// Rebuilds GPU textures (if format changed) and regenerates paper substrate + clean fields.
     public func rebuildSheet(config: PaperConfiguration, highDetail: Bool = false) throws {
         self.paperConfig = config
         self.drainRemainingSeconds = 0.0
@@ -188,6 +203,12 @@ public final class FluidSimulation {
             self.depositKB = try allocateTexture(width: dims.width, height: dims.height, label: "depositKB")
             self.depositSA = try allocateTexture(width: dims.width, height: dims.height, label: "depositSA")
             self.depositSB = try allocateTexture(width: dims.width, height: dims.height, label: "depositSB")
+
+            self.waterHat = try allocateTexture(width: dims.width, height: dims.height, label: "waterHat")
+            self.oilHat = try allocateTexture(width: dims.width, height: dims.height, label: "oilHat")
+            self.mobileKHat = try allocateTexture(width: dims.width, height: dims.height, label: "mobileKHat")
+            self.mobileSHat = try allocateTexture(width: dims.width, height: dims.height, label: "mobileSHat")
+
             self.waterOilPing = 0
             self.mobilePing = 0
             self.depositPing = 0
@@ -212,7 +233,6 @@ public final class FluidSimulation {
         encoder.setBytes(&uniforms, length: MemoryLayout<PaperGenUniforms>.stride, index: 0)
         dispatch2D(encoder: encoder, pipeline: paperGenPipeline, width: gridWidth, height: gridHeight)
 
-        // Initialize BOTH ping-pong halves so read/write swaps always start completely clean.
         encoder.setComputePipelineState(initFluidPipeline)
         encoder.setBytes(&uniforms, length: MemoryLayout<PaperGenUniforms>.stride, index: 0)
 
@@ -242,18 +262,20 @@ public final class FluidSimulation {
         self.depositPing = 0
     }
 
-    /// Triggers a smooth water drain pulse to gently land floating oil patterns onto the paper fibers.
     public func triggerWaterDrain(duration: Float = 1.4) {
         drainRemainingSeconds = max(drainRemainingSeconds, duration)
     }
 
-    public func updateControlState(tilt: TiltVector, physics: PhysicsParameters) {
+    public func updateControlState(
+        tilt: TiltVector,
+        physics: PhysicsParameters,
+        sheetBend: SheetBendState = .flat
+    ) {
         self.tilt = tilt
         self.physicsParams = physics
+        self.sheetBend = sheetBend
     }
 
-    /// Advances the physics simulation by one frame (`dt`), optionally pouring continuously while held.
-    /// Can be called headlessly in unit tests or paired with `render(...)`.
     public func stepSimulation(
         dt: Float,
         time: Float,
@@ -275,8 +297,6 @@ public final class FluidSimulation {
         }
     }
 
-    /// Computes normalized sheet rect inside the open visible workspace (respecting open indie desk panels).
-    /// `insets` = `(leftPt, topPt, rightPt, bottomPt)` in logical points scaled to drawable pixels.
     public func computeSheetRect(
         viewportSize: SIMD2<Float>,
         insetsPx: SIMD4<Float> = SIMD4<Float>(24, 24, 24, 24)
@@ -317,7 +337,6 @@ public final class FluidSimulation {
         return SIMD2<Float>(u, v)
     }
 
-    /// Executes simulation step + full Kubelka-Munk studio render in a single command buffer.
     public func stepAndRender(
         to drawable: CAMetalDrawable,
         renderPassDescriptor: MTLRenderPassDescriptor,
@@ -371,7 +390,8 @@ public final class FluidSimulation {
             buckleFactor: paperConfig.effectiveBuckleFactor,
             oilBarrier: paperConfig.base.oilBarrier,
             sheetRect: sheetRect,
-            pointerIndicator: pointerInd
+            pointerIndicator: pointerInd,
+            bend: sheetBend
         )
 
         encoder.setRenderPipelineState(renderPipeline)
@@ -407,7 +427,7 @@ public final class FluidSimulation {
             return
         }
 
-        // 1. Continuous Press-and-Hold Pouring Pass (injects water + oil+solvent+pigment every held frame!)
+        // 1. Continuous Press-and-Hold Emulsion Pour / Water / Tissue Blot
         if let pour = activePour,
            pour.sheetUV.x >= 0, pour.sheetUV.x <= 1,
            pour.sheetUV.y >= 0, pour.sheetUV.y <= 1,
@@ -419,34 +439,29 @@ public final class FluidSimulation {
             pourTickCounter &+= 1
             let rate = pour.recipe.flowRate * clampedDt
 
-            // Water arrives TOGETHER with oil paint in oilWaterMix mode!
-            let waterShare = max(0.05, min(0.95, pour.recipe.waterInMixRatio))
-            let oilShare = max(0.10, 1.0 - waterShare * 0.65)
+            let waterShare = max(0.15, min(0.95, pour.recipe.waterInMixRatio))
+            let oilShare = max(0.12, 1.0 - waterShare * 0.62)
             let waterFlux: Float
             let oilFlux: Float
             let radialPush: Float
 
             switch pour.mode {
             case .oilWaterMix:
-                waterFlux = 3.4 * waterShare * rate
-                oilFlux = 2.8 * oilShare * rate
-                radialPush = (66.0 + 52.0 * pour.recipe.flowRate) * (0.65 + 0.55 * waterShare)
+                waterFlux = 3.8 * waterShare * rate
+                oilFlux = 2.9 * oilShare * rate
+                radialPush = (105.0 + 75.0 * pour.recipe.flowRate) * (0.65 + 0.55 * waterShare)
             case .pureWater:
-                waterFlux = 3.8 * rate
+                waterFlux = 4.2 * rate
                 oilFlux = 0.0
-                radialPush = 78.0 * pour.recipe.flowRate
+                radialPush = 120.0 * pour.recipe.flowRate
             case .tissueBlot:
-                waterFlux = 2.6 * rate
+                waterFlux = 2.8 * rate
                 oilFlux = 0.0
                 radialPush = 0.0
-            case .solventDrop:
-                waterFlux = 0.0
-                oilFlux = 2.5 * rate
-                radialPush = 92.0 * pour.recipe.flowRate
             }
 
             let radiusMM = (pour.mode == .tissueBlot)
-                ? pour.recipe.nozzleRadiusMM * 1.9
+                ? pour.recipe.nozzleRadiusMM * 1.95
                 : pour.recipe.nozzleRadiusMM
             let radiusUV = radiusMM / paperConfig.effectiveHeightMM
 
@@ -457,7 +472,7 @@ public final class FluidSimulation {
                 pigmentK: pour.recipe.pigment.absorptionK,
                 pigmentS: pour.recipe.pigment.scatteringS,
                 heavyWeight: pour.recipe.pigment.sedimentationWeight,
-                solventFraction: pour.recipe.initialSolventFraction,
+                oilLooseness: pour.recipe.initialSolventFraction,
                 radiusUV: radiusUV,
                 waterFlux: waterFlux,
                 oilFlux: oilFlux,
@@ -483,17 +498,10 @@ public final class FluidSimulation {
             encoder.setTexture(msOut, index: 8)
             encoder.setBytes(&pourUniforms, length: MemoryLayout<PourUniforms>.stride, index: 0)
             dispatch2D(encoder: encoder, pipeline: pourPipeline, width: gridWidth, height: gridHeight)
-
-            // Copy unchanged deposit textures conceptually by swapping only after full step;
-            // to keep deposit ping aligned with fluid ping, swap ping for fluid AND synchronize deposit via copy?
-            // Even cleaner: pour only modifies water/oil/mobileK/mobileS, so we encode 1 blit/copy?
-            // Actually, we simply pass depositSrc -> depositDst during advectAndDeposit!
-            // So after pour swaps ping, depositSrc must stay valid: therefore we keep deposit copy OR run pour in-place?
-            // Wait: simpler & faster -> swap `ping` here, AND copy depositSrc -> depositDst? No: just keep a separate depositPing!
             swapFluidOnly()
         }
 
-        // 2. Coupled Multi-Phase Fluid Sub-Steps
+        // 2. Sharp 2nd-Order MacCormack Multi-Phase Sub-Steps
         let count = max(1, substeps)
         let subDt = clampedDt / Float(count)
 
@@ -505,51 +513,73 @@ public final class FluidSimulation {
                 config: paperConfig,
                 physics: physicsParams,
                 tilt: tilt,
+                bend: sheetBend,
                 drainFactor: activeDrain,
                 fastDryBoost: fastDry,
                 time: time + Float(stepIdx) * subDt
             )
 
-            // Pass A: Forces & Velocities (waterSrc -> waterDst, oilSrc -> oilDst)
+            // Pass A: Forces, Critical Tilt Gravity & 3D Crease Slopes
             if let wIn = waterSrc, let wOut = waterDst,
                let oIn = oilSrc, let oOut = oilDst,
-               let mkIn = mobileKSrc, let dkIn = depositKSrc {
+               let dkIn = depositKSrc {
                 encoder.setComputePipelineState(forceStepPipeline)
                 encoder.setTexture(paperTex, index: 0)
                 encoder.setTexture(wIn, index: 1)
                 encoder.setTexture(wOut, index: 2)
                 encoder.setTexture(oIn, index: 3)
                 encoder.setTexture(oOut, index: 4)
-                encoder.setTexture(mkIn, index: 5)
-                encoder.setTexture(dkIn, index: 6)
+                encoder.setTexture(dkIn, index: 5)
                 encoder.setBytes(&stepUniforms, length: MemoryLayout<FluidStepUniforms>.stride, index: 0)
                 dispatch2D(encoder: encoder, pipeline: forceStepPipeline, width: gridWidth, height: gridHeight)
                 swapWaterOilOnly()
             }
 
-            // Pass B: Conservative Advection, Evaporation, Sedimentation & Deposition
-            if let wIn = waterSrc, let wOut = waterDst,
-               let oIn = oilSrc, let oOut = oilDst,
-               let mkIn = mobileKSrc, let mkOut = mobileKDst,
-               let msIn = mobileSSrc, let msOut = mobileSDst,
+            // Pass B1: MacCormack Forward Prediction (phi_hat)
+            if let wIn = waterSrc, let wHat = waterHat,
+               let oIn = oilSrc, let oHat = oilHat,
+               let mkIn = mobileKSrc, let mkHat = mobileKHat,
+               let msIn = mobileSSrc, let msHat = mobileSHat {
+                encoder.setComputePipelineState(advectPredictPipeline)
+                encoder.setTexture(wIn, index: 0)
+                encoder.setTexture(wHat, index: 1)
+                encoder.setTexture(oIn, index: 2)
+                encoder.setTexture(oHat, index: 3)
+                encoder.setTexture(mkIn, index: 4)
+                encoder.setTexture(mkHat, index: 5)
+                encoder.setTexture(msIn, index: 6)
+                encoder.setTexture(msHat, index: 7)
+                encoder.setBytes(&stepUniforms, length: MemoryLayout<FluidStepUniforms>.stride, index: 0)
+                dispatch2D(encoder: encoder, pipeline: advectPredictPipeline, width: gridWidth, height: gridHeight)
+            }
+
+            // Pass B2: Sharp MacCormack Correction + Contact Rim Contour + Dry-Paper Imprinting
+            if let wOrig = waterSrc, let wHat = waterHat, let wOut = waterDst,
+               let oOrig = oilSrc, let oHat = oilHat, let oOut = oilDst,
+               let mkOrig = mobileKSrc, let mkHat = mobileKHat, let mkOut = mobileKDst,
+               let msOrig = mobileSSrc, let msHat = mobileSHat, let msOut = mobileSDst,
                let dkIn = depositKSrc, let dkOut = depositKDst,
                let dsIn = depositSSrc, let dsOut = depositSDst {
-                encoder.setComputePipelineState(advectDepositPipeline)
+                encoder.setComputePipelineState(advectCorrectPipeline)
                 encoder.setTexture(paperTex, index: 0)
-                encoder.setTexture(wIn, index: 1)
-                encoder.setTexture(wOut, index: 2)
-                encoder.setTexture(oIn, index: 3)
-                encoder.setTexture(oOut, index: 4)
-                encoder.setTexture(mkIn, index: 5)
-                encoder.setTexture(mkOut, index: 6)
-                encoder.setTexture(msIn, index: 7)
-                encoder.setTexture(msOut, index: 8)
-                encoder.setTexture(dkIn, index: 9)
-                encoder.setTexture(dkOut, index: 10)
-                encoder.setTexture(dsIn, index: 11)
-                encoder.setTexture(dsOut, index: 12)
+                encoder.setTexture(wOrig, index: 1)
+                encoder.setTexture(wHat, index: 2)
+                encoder.setTexture(wOut, index: 3)
+                encoder.setTexture(oOrig, index: 4)
+                encoder.setTexture(oHat, index: 5)
+                encoder.setTexture(oOut, index: 6)
+                encoder.setTexture(mkOrig, index: 7)
+                encoder.setTexture(mkHat, index: 8)
+                encoder.setTexture(mkOut, index: 9)
+                encoder.setTexture(msOrig, index: 10)
+                encoder.setTexture(msHat, index: 11)
+                encoder.setTexture(msOut, index: 12)
+                encoder.setTexture(dkIn, index: 13)
+                encoder.setTexture(dkOut, index: 14)
+                encoder.setTexture(dsIn, index: 15)
+                encoder.setTexture(dsOut, index: 16)
                 encoder.setBytes(&stepUniforms, length: MemoryLayout<FluidStepUniforms>.stride, index: 0)
-                dispatch2D(encoder: encoder, pipeline: advectDepositPipeline, width: gridWidth, height: gridHeight)
+                dispatch2D(encoder: encoder, pipeline: advectCorrectPipeline, width: gridWidth, height: gridHeight)
                 swapAllPingPong()
             }
         }
@@ -557,7 +587,6 @@ public final class FluidSimulation {
         encoder.endEncoding()
     }
 
-    // Independent ping-pong swaps keep every texture's read/write parity 100% exact without extra blits!
     private func swapFluidOnly() {
         waterOilPing = 1 - waterOilPing
         mobilePing = 1 - mobilePing
@@ -573,7 +602,6 @@ public final class FluidSimulation {
         depositPing = 1 - depositPing
     }
 
-    /// Reads back a region of any simulation texture for automated physics verification tests.
     public enum InspectionLayer: Sendable {
         case paper
         case water
@@ -588,12 +616,12 @@ public final class FluidSimulation {
         let tex: MTLTexture?
         switch layer {
         case .paper: tex = paperStaticTex
-        case .water: tex = activeWaterTex
-        case .oil: tex = activeOilTex
-        case .mobileK: tex = activeMobileKTex
-        case .mobileS: tex = activeMobileSTex
-        case .depositK: tex = activeDepositKTex
-        case .depositS: tex = activeDepositSTex
+        case .water: tex = waterSrc
+        case .oil: tex = oilSrc
+        case .mobileK: tex = mobileKSrc
+        case .mobileS: tex = mobileSSrc
+        case .depositK: tex = depositKSrc
+        case .depositS: tex = depositSSrc
         }
         guard let tex else { return nil }
 
@@ -656,17 +684,95 @@ public final class FluidSimulation {
         )
     }
 
-    /// Backwards-compatible helper for Phase 1 paper/water checks.
-    public func sampleTextureStats(isWater: Bool) -> TextureStats? {
-        sampleTextureStats(layer: isWater ? .water : .paper, centeredBoxSize: 64)
-    }
+    /// Renders the current studio sheet offscreen into a `CGImage` (for export & visual verification).
+    public func renderOffscreenImage(width: Int = 1024, height: Int = 1440, time: Float = 1.0) -> CGImage? {
+        guard let paperTex = paperStaticTex,
+              let waterTex = waterSrc,
+              let oilTex = oilSrc,
+              let mkTex = mobileKSrc,
+              let msTex = mobileSSrc,
+              let dkTex = depositKSrc,
+              let dsTex = depositSSrc else {
+            return nil
+        }
 
-    private var activeWaterTex: MTLTexture? { waterOilPing == 0 ? waterA : waterB }
-    private var activeOilTex: MTLTexture? { waterOilPing == 0 ? oilA : oilB }
-    private var activeMobileKTex: MTLTexture? { mobilePing == 0 ? mobileKA : mobileKB }
-    private var activeMobileSTex: MTLTexture? { mobilePing == 0 ? mobileSA : mobileSB }
-    private var activeDepositKTex: MTLTexture? { depositPing == 0 ? depositKA : depositKB }
-    private var activeDepositSTex: MTLTexture? { depositPing == 0 ? depositSA : depositSB }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .bgra8Unorm,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = [.renderTarget, .shaderRead]
+        desc.storageMode = .shared
+        guard let targetTex = device.makeTexture(descriptor: desc),
+              let commandBuffer = commandQueue.makeCommandBuffer() else {
+            return nil
+        }
+
+        let rpd = MTLRenderPassDescriptor()
+        rpd.colorAttachments[0].texture = targetTex
+        rpd.colorAttachments[0].loadAction = .clear
+        rpd.colorAttachments[0].storeAction = .store
+        rpd.colorAttachments[0].clearColor = MTLClearColor(red: 0.11, green: 0.095, blue: 0.085, alpha: 1.0)
+
+        let vpSize = SIMD2<Float>(Float(width), Float(height))
+        let sheetRect = computeSheetRect(viewportSize: vpSize, insetsPx: SIMD4<Float>(36, 36, 36, 36))
+
+        var uniforms = StudioRenderUniforms(
+            viewportSize: vpSize,
+            sheetAspect: paperConfig.effectiveAspectRatio,
+            time: time,
+            paperColor: paperConfig.base.baseColorRGB,
+            wetDarkening: paperConfig.base.wetDarkening,
+            tiltDegrees: tilt.tiltDegrees,
+            gravity2D: tilt.gravity2D,
+            grainAmplitude: paperConfig.effectiveGrainAmplitude,
+            mmPerTexel: paperConfig.millimetersPerTexel(gridWidth: gridWidth),
+            buckleFactor: paperConfig.effectiveBuckleFactor,
+            oilBarrier: paperConfig.base.oilBarrier,
+            sheetRect: sheetRect,
+            pointerIndicator: .zero,
+            bend: sheetBend
+        )
+
+        if let encoder = commandBuffer.makeRenderCommandEncoder(descriptor: rpd) {
+            encoder.setRenderPipelineState(renderPipeline)
+            encoder.setFragmentTexture(paperTex, index: 0)
+            encoder.setFragmentTexture(waterTex, index: 1)
+            encoder.setFragmentTexture(oilTex, index: 2)
+            encoder.setFragmentTexture(mkTex, index: 3)
+            encoder.setFragmentTexture(msTex, index: 4)
+            encoder.setFragmentTexture(dkTex, index: 5)
+            encoder.setFragmentTexture(dsTex, index: 6)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<StudioRenderUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+        }
+
+        commandBuffer.commit()
+        commandBuffer.waitUntilCompleted()
+
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let bytesPerRow = width * 4
+        targetTex.getBytes(&bytes, bytesPerRow: bytesPerRow, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo = CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.premultipliedFirst.rawValue
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: CGBitmapInfo(rawValue: bitmapInfo),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
 
     private func allocateTexture(width: Int, height: Int, label: String) throws -> MTLTexture {
         let desc = MTLTextureDescriptor.texture2DDescriptor(

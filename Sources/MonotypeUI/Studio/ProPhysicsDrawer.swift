@@ -97,7 +97,7 @@ public struct ProPhysicsDrawer: View {
                     title: "Предел угла",
                     valueText: String(format: "%.0f°", tiltController.tuning.maxTiltDegrees),
                     value: $tiltController.tuning.maxTiltDegrees,
-                    range: 20.0...60.0
+                    range: 35.0...84.0
                 )
             }
             .padding(12)

@@ -93,12 +93,12 @@ public enum PigmentCatalog {
 
     public static let phthaloBlue = OilPigment(
         id: "phthalo_blue",
-        name: "Фталоцианиновый синий",
-        shortName: "Фтало",
-        densityGcm3: 1.6,
-        absorptionK: SIMD3<Float>(3.55, 0.78, 0.10),
-        scatteringS: SIMD3<Float>(0.03, 0.14, 0.24),
-        swatchRGB: SIMD3<Float>(0.04, 0.26, 0.62)
+        name: "Берлинская лазурь / Индиго",
+        shortName: "Синий",
+        densityGcm3: 1.85,
+        absorptionK: SIMD3<Float>(3.85, 1.22, 0.20),
+        scatteringS: SIMD3<Float>(0.02, 0.08, 0.22),
+        swatchRGB: SIMD3<Float>(0.07, 0.24, 0.56)
     )
 
     public static let indianYellow = OilPigment(

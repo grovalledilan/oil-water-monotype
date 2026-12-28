@@ -38,11 +38,11 @@ public struct TiltTuning: Equatable, Sendable {
     public var autoPauseWhileDrawing: Bool
 
     public init(
-        deadzoneDegrees: Float = 2.5,
-        maxTiltDegrees: Float = 45.0,
-        linearityBlend: Float = 0.35,
-        smoothingCutoffHz: Float = 14.0,
-        shakeThresholdG: Float = 0.45,
+        deadzoneDegrees: Float = 2.0,
+        maxTiltDegrees: Float = 78.0,
+        linearityBlend: Float = 0.55,
+        smoothingCutoffHz: Float = 22.0,
+        shakeThresholdG: Float = 0.42,
         autoPauseWhileDrawing: Bool = true
     ) {
         self.deadzoneDegrees = deadzoneDegrees
@@ -220,10 +220,16 @@ public final class TiltController {
         setVirtualTilt(degrees: virtualTargetDegrees + deltaDegrees)
     }
 
-    /// Injects a short manual shake/flick impulse (available from the indie tilt desk).
+    /// Injects a sharp manual flick/surge impulse along the current tilt direction (or random if flat).
     public func triggerManualShakeImpulse() {
-        let angle = Float.random(in: 0..<(2 * .pi))
-        filteredShake = SIMD2<Float>(cos(angle), sin(angle)) * 0.85
+        let dir: SIMD2<Float>
+        if simd_length(virtualTargetDegrees) > 2.0 {
+            dir = simd_normalize(virtualTargetDegrees)
+        } else {
+            let angle = Float.random(in: 0..<(2 * .pi))
+            dir = SIMD2<Float>(cos(angle), sin(angle))
+        }
+        filteredShake = dir * 1.25
     }
 
     /// Engages or releases automatic gravity clutch during pen/finger canvas interaction.

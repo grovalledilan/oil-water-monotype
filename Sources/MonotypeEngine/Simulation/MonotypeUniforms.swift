@@ -38,12 +38,12 @@ public struct PaperGenUniforms: Sendable {
     }
 }
 
-/// Pouring / direct studio tool mode encoded into PourUniforms.mode.
+/// Direct studio tool mode encoded into PourUniforms.mode.
+/// Note: White Spirit is NEVER dripped onto the sheet — it only loosens oil paint before mixing with water.
 public enum PourKernelMode: UInt32, Sendable {
-    case oilWaterMix = 0   // Primary: cold water + thinned oil emulsion poured together!
-    case pureWater = 1     // Additional pure water puddle / channel
-    case tissueBlot = 2    // Soft tissue paper: absorbs excess standing water & locks/lifts oil print!
-    case solventDrop = 3   // Pure odorless White Spirit drop (Marangoni crater / lace bloom)
+    case oilWaterMix = 0   // Primary: cold water + non-miscible floating oil membrane poured together!
+    case pureWater = 1     // Additional clear water to guide / swell puddles
+    case tissueBlot = 2    // Soft tissue paper / roll absorbing standing water & gently lifting spots
 }
 
 /// Uniforms for continuous press-and-hold pouring & blotting kernel (96 bytes, 16-byte aligned).
@@ -52,21 +52,21 @@ public struct PourUniforms: Sendable {
     public var centerUV: SIMD2<Float>
 
     public var pigmentK: SIMD4<Float>     // rgb = K coeffs, w = heavy mineral sedimentation weight
-    public var pigmentS: SIMD4<Float>     // rgb = S coeffs, w = initial solvent fraction
+    public var pigmentS: SIMD4<Float>     // rgb = S coeffs, w = oil film mobility / looseness
 
     public var radiusUV: Float
-    public var waterFlux: Float           // volume of water added during this frame dt
-    public var oilFlux: Float             // volume of oil+solvent added during this frame dt
-    public var radialPush: Float          // outward impingement velocity magnitude
+    public var waterFlux: Float
+    public var oilFlux: Float
+    public var radialPush: Float
 
     public var porosity: Float
-    public var holdDuration: Float        // seconds pointer has been held (enriches organic ring growth)
+    public var holdDuration: Float
     public var mode: UInt32
     public var seed: UInt32
 
-    public var pointerVelocity: SIMD2<Float> // directional drag momentum in texels/sec
-    public var emulsionStyle: UInt32         // 0 = veil (oil into water), 1 = bubbles (water into oil)
-    public var oilConcentration: Float       // 0..1 controls pigment richness (delicate veil vs bold dark)
+    public var pointerVelocity: SIMD2<Float>
+    public var emulsionStyle: UInt32      // 0 = silk veil (oil -> water), 1 = bubbles/speckles (water -> oil)
+    public var oilConcentration: Float    // 0..1 pigment richness (gossamer veil vs rich dark ink)
 
     public init(
         gridWidth: Int,
@@ -75,7 +75,7 @@ public struct PourUniforms: Sendable {
         pigmentK: SIMD3<Float>,
         pigmentS: SIMD3<Float>,
         heavyWeight: Float,
-        solventFraction: Float,
+        oilLooseness: Float,
         radiusUV: Float,
         waterFlux: Float,
         oilFlux: Float,
@@ -91,7 +91,7 @@ public struct PourUniforms: Sendable {
         self.gridSize = SIMD2<UInt32>(UInt32(gridWidth), UInt32(gridHeight))
         self.centerUV = centerUV
         self.pigmentK = SIMD4<Float>(pigmentK.x, pigmentK.y, pigmentK.z, heavyWeight)
-        self.pigmentS = SIMD4<Float>(pigmentS.x, pigmentS.y, pigmentS.z, solventFraction)
+        self.pigmentS = SIMD4<Float>(pigmentS.x, pigmentS.y, pigmentS.z, oilLooseness)
         self.radiusUV = radiusUV
         self.waterFlux = waterFlux
         self.oilFlux = oilFlux
@@ -106,7 +106,7 @@ public struct PourUniforms: Sendable {
     }
 }
 
-/// Uniforms for per-substep coupled water/oil dynamics & advection-deposition kernels (96 bytes).
+/// Uniforms for per-substep coupled water/oil dynamics, MacCormack advection, and imprinting (128 bytes).
 public struct FluidStepUniforms: Sendable {
     public var gridSize: SIMD2<UInt32>
     public var dt: Float
@@ -118,7 +118,7 @@ public struct FluidStepUniforms: Sendable {
     public var marangoniStrength: Float
     public var cohesionStrength: Float
     public var baseOilViscosity: Float
-    public var surfaceTensionScale: Float  // normalized around 20°C water (~1.0)
+    public var surfaceTensionScale: Float
 
     public var solventEvapRate: Float
     public var waterEvapRate: Float
@@ -127,8 +127,11 @@ public struct FluidStepUniforms: Sendable {
 
     public var grainAmplitude: Float
     public var buckleFactor: Float
-    public var drainFactor: Float          // > 0 when user triggers "Слить воду"
-    public var fastDryBoost: Float         // > 1 when user holds/triggers "Подсушить"
+    public var drainFactor: Float
+    public var fastDryBoost: Float
+
+    public var creaseParams: SIMD4<Float>   // x=depth, y=cosA, z=sinA, w=mode
+    public var cornerLift: SIMD4<Float>     // TL, TR, BL, BR in [0..1]
 
     public var time: Float
     public var seed: UInt32
@@ -142,6 +145,7 @@ public struct FluidStepUniforms: Sendable {
         config: PaperConfiguration,
         physics: PhysicsParameters,
         tilt: TiltVector,
+        bend: SheetBendState,
         drainFactor: Float,
         fastDryBoost: Float,
         time: Float
@@ -163,18 +167,20 @@ public struct FluidStepUniforms: Sendable {
         self.buckleFactor = config.effectiveBuckleFactor
         self.drainFactor = drainFactor
         self.fastDryBoost = fastDryBoost
+        self.creaseParams = bend.packedCreaseParams
+        self.cornerLift = bend.cornerLift
         self.time = time
         self.seed = config.seed
     }
 }
 
-/// Uniforms for StudioRenderer.metal (96 bytes, 16-byte aligned).
+/// Uniforms for StudioRenderer.metal (128 bytes, 16-byte aligned).
 public struct StudioRenderUniforms: Sendable {
     public var viewportSize: SIMD2<Float>
     public var sheetAspect: Float
     public var time: Float
 
-    public var paperColor: SIMD4<Float>     // rgb = dry paper albedo, a = wetDarkening
+    public var paperColor: SIMD4<Float>       // rgb = dry paper albedo, a = wetDarkening
     public var tiltDegrees: SIMD2<Float>
     public var gravity2D: SIMD2<Float>
 
@@ -183,8 +189,11 @@ public struct StudioRenderUniforms: Sendable {
     public var buckleFactor: Float
     public var oilBarrier: Float
 
-    public var sheetRect: SIMD4<Float>      // x = minX, y = minY, z = width, w = height (normalized viewport)
-    public var pointerIndicator: SIMD4<Float> // xy = sheetUV, z = radiusUV, w = activeIntensity (0..1)
+    public var sheetRect: SIMD4<Float>        // x = minX, y = minY, z = width, w = height
+    public var pointerIndicator: SIMD4<Float> // xy = sheetUV, z = radiusUV, w = activeIntensity
+
+    public var creaseParams: SIMD4<Float>     // x=depth, y=cosA, z=sinA, w=mode
+    public var cornerLift: SIMD4<Float>       // TL, TR, BL, BR in [0..1]
 
     public init(
         viewportSize: SIMD2<Float>,
@@ -199,7 +208,8 @@ public struct StudioRenderUniforms: Sendable {
         buckleFactor: Float,
         oilBarrier: Float,
         sheetRect: SIMD4<Float>,
-        pointerIndicator: SIMD4<Float> = .zero
+        pointerIndicator: SIMD4<Float> = .zero,
+        bend: SheetBendState = .flat
     ) {
         self.viewportSize = viewportSize
         self.sheetAspect = sheetAspect
@@ -213,5 +223,7 @@ public struct StudioRenderUniforms: Sendable {
         self.oilBarrier = oilBarrier
         self.sheetRect = sheetRect
         self.pointerIndicator = pointerIndicator
+        self.creaseParams = bend.packedCreaseParams
+        self.cornerLift = bend.cornerLift
     }
 }

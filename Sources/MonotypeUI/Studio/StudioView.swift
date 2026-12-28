@@ -8,6 +8,7 @@ public struct StudioView: View {
     @State private var paperConfig: PaperConfiguration = .studioDefault
     @State private var physicsParams: PhysicsParameters = .studioDefault
     @State private var paintRecipe: PaintMixRecipe = .studioDefault
+    @State private var sheetBend: SheetBendState = .flat
     @State private var tiltController = TiltController()
 
     @State private var activeTool: CanvasTool = .oilWaterMix
@@ -24,11 +25,12 @@ public struct StudioView: View {
         ZStack {
             // Full-bleed Metal fluid studio canvas framed cleanly inside the open indie desk
             let topInset: Float = showAllFormats ? 158 : 74
-            let rightInset: Float = showProPhysics ? 256 : 168
+            let rightInset: Float = showProPhysics ? 256 : 194
             MetalCanvasView(
                 paperConfig: paperConfig,
                 physicsParams: physicsParams,
                 paintRecipe: paintRecipe,
+                sheetBend: sheetBend,
                 tiltController: tiltController,
                 activeTool: activeTool,
                 isFastDrying: isFastDrying,
@@ -69,13 +71,13 @@ public struct StudioView: View {
                                 physics: $physicsParams,
                                 tiltController: tiltController
                             )
-                            .frame(maxHeight: 360)
+                            .frame(maxHeight: 280)
                             .transition(.move(edge: .trailing).combined(with: .opacity))
                         }
 
                         Spacer(minLength: 0)
 
-                        TiltGimbalPuck(tiltController: tiltController)
+                        TiltGimbalPuck(tiltController: tiltController, sheetBend: $sheetBend)
                     }
                 }
             }
@@ -85,19 +87,19 @@ public struct StudioView: View {
         #if os(macOS)
         .focusable()
         .onKeyPress(.leftArrow) {
-            tiltController.nudgeVirtualTilt(deltaDegrees: SIMD2<Float>(-4, 0))
+            tiltController.nudgeVirtualTilt(deltaDegrees: SIMD2<Float>(-8, 0))
             return .handled
         }
         .onKeyPress(.rightArrow) {
-            tiltController.nudgeVirtualTilt(deltaDegrees: SIMD2<Float>(4, 0))
+            tiltController.nudgeVirtualTilt(deltaDegrees: SIMD2<Float>(8, 0))
             return .handled
         }
         .onKeyPress(.upArrow) {
-            tiltController.nudgeVirtualTilt(deltaDegrees: SIMD2<Float>(0, -4))
+            tiltController.nudgeVirtualTilt(deltaDegrees: SIMD2<Float>(0, -8))
             return .handled
         }
         .onKeyPress(.downArrow) {
-            tiltController.nudgeVirtualTilt(deltaDegrees: SIMD2<Float>(0, 4))
+            tiltController.nudgeVirtualTilt(deltaDegrees: SIMD2<Float>(0, 8))
             return .handled
         }
         .onKeyPress(.space) {
@@ -106,6 +108,7 @@ public struct StudioView: View {
         }
         .onKeyPress(characters: CharacterSet(charactersIn: "rR")) { _ in
             tiltController.calibrateHorizon()
+            sheetBend = .flat
             return .handled
         }
         #endif
